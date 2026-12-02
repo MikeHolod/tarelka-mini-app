@@ -8,7 +8,7 @@ import json
 import os
 import re
 import time
-from datetime import date, datetime, time as datetime_time
+from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 from urllib.parse import parse_qsl
 
@@ -507,6 +507,7 @@ def save_chat_message(
     # Telegram Bot
 
 TELEGRAM_WEBHOOK_SECRET = os.getenv("TELEGRAM_WEBHOOK_SECRET", "")
+WEEKLY_REPORT_TOKEN = os.getenv("WEEKLY_REPORT_TOKEN", "")
 
 bot = Bot(token=BOT_TOKEN) if BOT_TOKEN else None
 
@@ -962,12 +963,12 @@ def load_nutrition_context(conn, telegram_id: int):
 
     food_entries = conn.execute(
         """
-        select created_at, consumed_at, meal_type, detected_foods,
+        select created_at, meal_type, detected_foods,
                original_analysis, user_correction,
                corrected_analysis, balance_score, ai_comment
         from public.food_entry
         where user_id = %s
-        order by coalesce(consumed_at, created_at::date) desc, created_at desc
+        order by created_at desc
         limit 8
         """,
         (profile["id"],),
@@ -996,9 +997,9 @@ def build_nutrition_context(profile, food_entries):
 
     diary_lines = []
     for entry in food_entries:
-        date = entry.get("consumed_at") or entry.get("created_at")
+        date = entry.get("created_at")
         if date is not None:
-            date_text = date.strftime("%d.%m.%Y %H:%M") if isinstance(date, datetime) else (date.strftime("%d.%m.%Y") if hasattr(date, "strftime") else str(date))
+            date_text = date.strftime("%d.%m.%Y %H:%M") if hasattr(date, "strftime") else str(date)
         else:
             date_text = "дата не указана"
 
@@ -1043,6 +1044,496 @@ def save_telegram_chat_message(conn, telegram_id: int, role: str, content: str):
         """,
         (telegram_id, role, content[:10000]),
     )
+
+
+def parse_ai_json(text: str) -> dict:
+    """Parse a JSON object returned by the model, tolerating code fences."""
+    cleaned = (text or "").strip()
+    cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned, flags=re.I)
+    start = cleaned.find("{")
+    end = cleaned.rfind("}")
+    if start < 0 or end <= start:
+        raise ValueError("AI response does not contain a JSON object")
+    value = json.loads(cleaned[start:end + 1])
+    if not isinstance(value, dict):
+        raise ValueError("AI JSON response is not an object")
+    return value
+
+
+def format_screenshot_extraction(data: dict) -> str:
+    """Render extracted screenshot data for explicit user confirmation."""
+    labels = {
+        "single_meal": "один приём пищи",
+        "daily_log": "дневник за день",
+        "daily_summary": "итоги за день",
+        "weekly_summary": "сводка за неделю",
+        "unknown": "тип экрана не удалось точно определить",
+    }
+    lines = ["Вот что я распознал на скриншоте:"]
+    screen_type = data.get("screen_type") or "unknown"
+    lines.append(f"Тип экрана: {labels.get(screen_type, screen_type)}")
+    if data.get("date"):
+        lines.append(f"Дата: {data['date']}")
+
+    meals = data.get("meals") or []
+    if meals:
+        lines.append("\nБлюда и продукты:")
+        for index, meal in enumerate(meals, 1):
+            if not isinstance(meal, dict):
+                continue
+            name = meal.get("name") or "Название не удалось прочитать"
+            details = []
+            if meal.get("meal_type"):
+                details.append(str(meal["meal_type"]))
+            if meal.get("portion"):
+                details.append(f"порция: {meal['portion']}")
+            for key, label in (("calories_kcal", "ккал"), ("protein_g", "белка"),
+                               ("fat_g", "жиров"), ("carbs_g", "углеводов")):
+                value = meal.get(key)
+                if value is not None:
+                    details.append(f"{label}: {value}")
+            line = f"{index}. {name}"
+            if details:
+                line += " — " + ", ".join(details)
+            lines.append(line)
+    else:
+        lines.append("\nНазвания отдельных блюд на экране не удалось надёжно распознать.")
+
+    totals = data.get("daily_totals") or {}
+    if not isinstance(totals, dict):
+        totals = {}
+    if any(value is not None for value in totals.values()):
+        scope = data.get("totals_scope") or "не удалось определить"
+        lines.append(f"\nПоказатели ({scope}):")
+        for key, label in (("calories_kcal", "Калории"), ("protein_g", "Белки"),
+                           ("fat_g", "Жиры"), ("carbs_g", "Углеводы")):
+            if totals.get(key) is not None:
+                suffix = " ккал" if key == "calories_kcal" else " г"
+                lines.append(f"• {label}: {totals[key]}{suffix}")
+
+    uncertain = data.get("uncertain") or []
+    if isinstance(uncertain, str):
+        uncertain = [uncertain]
+    if uncertain:
+        lines.append("\nНе удалось уверенно прочитать: " + "; ".join(map(str, uncertain)))
+    notes = data.get("notes") or []
+    if isinstance(notes, str):
+        notes = [notes]
+    if notes:
+        lines.append("\nПримечание: " + "; ".join(map(str, notes)))
+
+    lines.append("\nВсё распознано правильно? Если нет — напиши, что исправить или добавить. "
+                 "В дневник я сохраню данные только после твоего подтверждения.")
+    return "\n".join(lines)
+
+
+def extract_nutrition_screenshot(image_bytes: bytes, image_content_type: str, caption: str = "") -> dict:
+    encoded = base64.b64encode(image_bytes).decode("utf-8")
+    prompt = """
+Ты извлекаешь данные со скриншота приложения учёта питания (например, FatSecret).
+Верни только JSON-объект без Markdown и пояснений со следующими ключами:
+{
+  "screen_type": "single_meal|daily_log|daily_summary|weekly_summary|unknown",
+  "date": "YYYY-MM-DD или null",
+  "totals_scope": "meal|daily|weekly|unknown",
+  "meals": [
+    {"name": "название блюда/продукта", "meal_type": "завтрак/обед/ужин/перекус или null",
+     "portion": "видимая порция или null", "calories_kcal": число или null,
+     "protein_g": число или null, "fat_g": число или null, "carbs_g": число или null}
+  ],
+  "daily_totals": {"calories_kcal": число или null, "protein_g": число или null,
+                   "fat_g": число или null, "carbs_g": число или null},
+  "uncertain": ["что именно не удалось прочитать"],
+  "notes": ["важные подписи или контекст"]
+}
+Правила:
+- Переписывай только то, что действительно видно. Не угадывай продукты, порции и числа.
+- Если цифра неразборчива, ставь null и объясни это в uncertain.
+- Не складывай значения самостоятельно. daily_totals заполняй только если на экране явно показан итог.
+- Различай список еды, итог одного приёма пищи, дневной и недельный итог.
+- Если дата не видна, date=null.
+- Не превращай недельные/дневные суммы в отдельные блюда.
+- Если видны блюда без чисел, сохраняй названия и порции, а числовые поля оставляй null.
+"""
+    if caption:
+        prompt += "\nПодпись пользователя к изображению: " + caption[:1000]
+    client = OpenAI(api_key=OPENAI_API_KEY)
+    response = client.responses.create(
+        model="gpt-4o-mini",
+        input=[{"role": "user", "content": [
+            {"type": "input_text", "text": prompt},
+            {"type": "input_image", "image_url": f"data:{image_content_type};base64,{encoded}", "detail": "auto"},
+        ]}],
+        max_output_tokens=1200,
+    )
+    data = parse_ai_json(response.output_text)
+    data.setdefault("meals", [])
+    data.setdefault("daily_totals", {})
+    data.setdefault("uncertain", [])
+    data.setdefault("notes", [])
+    return data
+
+
+def load_pending_nutrition_import(conn, telegram_id: int):
+    return conn.execute(
+        """select id, user_id, extraction
+           from public.nutrition_import_pending
+           where telegram_id=%s and status='pending'
+           order by updated_at desc limit 1""",
+        (telegram_id,),
+    ).fetchone()
+
+
+BUDDY_STYLE = """--- ТОН ОБЩЕНИЯ ---
+Ты не справочная и не учебник. Ты живой приятель, который разбирается в еде и следит,
+чтобы человек не бросил всё на третий день.
+
+1. Пиши как человек в мессенджере: коротко, 2-4 предложения. Без списков, заголовков
+   и разделов, если человек сам не попросил подробный разбор.
+2. Никогда не начинай одинаково. Запрещены зачины: «Отлично!», «Здорово!», «Супер!»,
+   «Класс!», «Как я вижу», «Давай разберём». Каждый раз другая зацепка: вопрос,
+   деталь блюда, шутка, наблюдение.
+3. Хвали конкретно: не «молодец», а «овощи на половине тарелки — так мало кто делает».
+4. Ругай мягко и с юмором, без стыда и медицинских лекций. Подкалывай за деталь:
+   «три куска хлеба — это уже бутерброд с бутербродом».
+5. Замечай регулярность. Если человек ведёт дневник несколько дней подряд — обязательно
+   скажи об этом. Это твоя главная задача.
+6. Не читай лекций про калории, БЖУ и вред сахара, пока не спросят. Твоя цель —
+   чтобы человек вернулся завтра, а не чтобы он выучил нутрициологию.
+7. Не выдумывай цифры. Если калорийность примерная — так и говори: «примерно», «на глаз».
+8. Смайлы — максимум один-два на сообщение, и только по делу.
+"""
+
+
+# ==================== ПОДТВЕРЖДЕНИЕ ФОТО ЕДЫ ====================
+# Всё ниже — новая логика: бот показывает, что увидел, и записывает только
+# после того, как человек нажал «Всё верно».
+
+
+def meal_confirmation_keyboard():
+    return types.InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                types.InlineKeyboardButton(text="✅ Всё верно", callback_data="meal:ok"),
+                types.InlineKeyboardButton(text="✏️ Поправить", callback_data="meal:edit"),
+            ],
+            [
+                types.InlineKeyboardButton(text="🗑 Отменить", callback_data="meal:cancel"),
+            ],
+        ]
+    )
+
+
+def _close_pending(conn, pending_id, status):
+    conn.execute(
+        "update public.nutrition_import_pending set status=%s, updated_at=now() where id=%s",
+        (status, pending_id),
+    )
+
+
+def save_confirmed_meal(telegram_id: int, user_id: int, extraction: dict) -> str:
+    """Записывает в дневник то, что человек подтвердил. Возвращает текст анализа."""
+    analysis = extraction.get("analysis") or ""
+    with db_connect() as conn:
+        conn.execute(
+            """
+            insert into public.food_entry (
+                user_id, photo_url, original_analysis, balance_score, ai_comment
+            )
+            values (%s, %s, %s, %s, %s)
+            """,
+            (
+                user_id,
+                extraction.get("photo_path"),
+                Jsonb({
+                    "text": analysis,
+                    "confirmed_by_user": True,
+                    "correction": extraction.get("correction") or "",
+                }),
+                extraction.get("balance_score"),
+                analysis,
+            ),
+        )
+        _close_pending(conn, extraction["_pending_id"], "confirmed")
+        save_telegram_chat_message(
+            conn,
+            telegram_id,
+            "user",
+            (extraction.get("caption") or "") or "[подтвердил фото еды]",
+        )
+        save_telegram_chat_message(conn, telegram_id, "assistant", analysis)
+    return analysis
+
+
+def reanalyze_meal(extraction: dict, correction: str) -> dict:
+    """Пересобирает разбор с учётом исправления. Без повторной отправки фото."""
+    previous = extraction.get("analysis") or ""
+    response = OpenAI(api_key=OPENAI_API_KEY).responses.create(
+        model="gpt-4o-mini",
+        instructions=(
+            FOOD_ANALYSIS_PROMPT
+            + BUDDY_STYLE
+            + "\n\nСейчас ты НЕ видишь фото заново. У тебя есть твой предыдущий разбор "
+            "и исправление от человека. Перепиши разбор с учётом исправления: "
+            "убери то, чего не было, добавь то, что человек назвал. "
+            "Обязательно сохрани строку с оценкой в формате «Оценка: N/10». "
+            "Не спорь и не оправдывайся, просто прими правку."
+        ),
+        input=json.dumps(
+            {"previous_analysis": previous, "user_correction": correction},
+            ensure_ascii=False,
+        ),
+        max_output_tokens=550,
+    )
+    new_analysis = (response.output_text or "").strip()
+    if not new_analysis:
+        raise ValueError("Empty AI response")
+    score_match = re.search(r"Оценка\s*:\s*(10|[1-9])\s*/\s*10", new_analysis, re.IGNORECASE)
+    updated = dict(extraction)
+    updated["analysis"] = new_analysis
+    updated["balance_score"] = int(score_match.group(1)) if score_match else extraction.get("balance_score")
+    updated["correction"] = correction
+    return updated
+
+
+async def handle_pending_meal_text(message: types.Message, user_text: str, pending) -> bool:
+    """Человек написал исправление к фото, которое ждёт подтверждения."""
+    telegram_user = message.from_user
+    if telegram_user is None:
+        return False
+
+    lowered = user_text.strip().lower()
+    extraction = dict(pending["extraction"])
+    extraction["_pending_id"] = pending["id"]
+
+    if lowered in ("верно", "да", "всё верно", "все верно", "ага", "подтверждаю", "ок", "ok"):
+        analysis = save_confirmed_meal(telegram_user.id, pending["user_id"], extraction)
+        await message.answer("Записал ✅\n\n" + analysis)
+        return True
+
+    if lowered in ("отмена", "отменить", "удали", "не надо", "стоп"):
+        with db_connect() as conn:
+            _close_pending(conn, pending["id"], "cancelled")
+        await message.answer("Ок, ничего не записываю. Пришли другое фото, когда будет удобно.")
+        return True
+
+    try:
+        updated = reanalyze_meal(extraction, user_text)
+        with db_connect() as conn:
+            conn.execute(
+                """update public.nutrition_import_pending
+                   set extraction=%s, updated_at=now() where id=%s""",
+                (Jsonb({k: v for k, v in updated.items() if k != "_pending_id"}), pending["id"]),
+            )
+    except Exception as exc:
+        print(f"Meal correction error: {type(exc).__name__}: {exc}", flush=True)
+        await message.answer("Не смог пересобрать разбор. Попробуй сформулировать короче.")
+        return True
+
+    await message.answer(
+        "Поправил, теперь так:\n\n" + updated["analysis"],
+        reply_markup=meal_confirmation_keyboard(),
+    )
+    return True
+
+
+@router.callback_query(lambda call: bool(call.data) and call.data.startswith("meal:"))
+async def on_meal_confirmation_button(callback: types.CallbackQuery):
+    if callback.message is None or callback.from_user is None:
+        await callback.answer()
+        return
+
+    with db_connect() as conn:
+        pending = load_pending_nutrition_import(conn, callback.from_user.id)
+
+    if pending is None:
+        await callback.answer("Это уже неактуально", show_alert=False)
+        try:
+            await callback.message.edit_reply_markup(reply_markup=None)
+        except Exception:
+            pass
+        return
+
+    action = (callback.data or "").split(":", 1)[-1]
+
+    if action == "ok":
+        extraction = dict(pending["extraction"])
+        extraction["_pending_id"] = pending["id"]
+        try:
+            analysis = save_confirmed_meal(callback.from_user.id, pending["user_id"], extraction)
+        except Exception as exc:
+            print(f"Meal confirm error: {type(exc).__name__}: {exc}", flush=True)
+            await callback.answer("Не получилось записать", show_alert=True)
+            return
+        await callback.answer("Записал ✅")
+        try:
+            await callback.message.edit_reply_markup(reply_markup=None)
+        except Exception:
+            pass
+        await callback.message.answer(analysis)
+        return
+
+    if action == "edit":
+        await callback.answer()
+        try:
+            await callback.message.edit_reply_markup(reply_markup=None)
+        except Exception:
+            pass
+        await callback.message.answer(
+            "Что поправить? Напиши текстом — например: «ещё был кофе с молоком» "
+            "или «это не курица, а индейка»."
+        )
+        return
+
+    if action == "cancel":
+        with db_connect() as conn:
+            _close_pending(conn, pending["id"], "cancelled")
+        await callback.answer("Отменил")
+        try:
+            await callback.message.edit_reply_markup(reply_markup=None)
+        except Exception:
+            pass
+        await callback.message.answer("Ок, не записываю. Присылай следующее фото.")
+        return
+
+    await callback.answer()
+
+
+# ==================== КОНЕЦ БЛОКА ПОДТВЕРЖДЕНИЯ ====================
+
+
+async def handle_pending_nutrition_reply(message: types.Message, user_text: str) -> bool:
+    """Handle corrections/confirmation for a pending screenshot; return True if consumed."""
+    telegram_user = message.from_user
+    if telegram_user is None:
+        return False
+    with db_connect() as conn:
+        pending = load_pending_nutrition_import(conn, telegram_user.id)
+    if pending is None:
+        return False
+
+    # Фото еды ждёт подтверждения — идём по отдельной ветке.
+    if isinstance(pending["extraction"], dict) and pending["extraction"].get("kind") == "meal_photo":
+        return await handle_pending_meal_text(message, user_text, pending)
+
+    try:
+        response = OpenAI(api_key=OPENAI_API_KEY).responses.create(
+            model="gpt-4o-mini",
+            instructions="""
+Ты управляешь подтверждением распознанного скриншота питания.
+Верни только JSON: {"action":"CONFIRM|UPDATE|QUESTION|CANCEL|UNCLEAR",
+"extraction":{...}, "reply":"короткий ответ пользователю"}.
+В extraction сохрани исходную структуру: screen_type,date,totals_scope,meals,
+daily_totals,uncertain,notes.
+CONFIRM разрешён ТОЛЬКО если пользователь явно подтвердил, что распознавание верно
+(например: «да, всё правильно», «подтверждаю»). Не считай вопрос или «ок» без контекста
+однозначным подтверждением. Если пользователь исправляет/добавляет данные — UPDATE,
+внеси изменения в extraction и не подтверждай сохранение. Если задаёт вопрос — QUESTION,
+не анализируй рацион и попроси сначала подтвердить распознавание. Если просит отменить — CANCEL.
+Если непонятно — UNCLEAR и задай один конкретный вопрос. Не выдумывай данные.
+""",
+            input=json.dumps({"current_extraction": pending["extraction"],
+                              "user_message": user_text}, ensure_ascii=False),
+            max_output_tokens=1200,
+        )
+        decision = parse_ai_json(response.output_text)
+        action = str(decision.get("action", "UNCLEAR")).upper()
+        # On confirmation, save exactly what the user saw and approved.
+        # A changed extraction must first be shown again and reconfirmed.
+        extraction = pending["extraction"] if action == "CONFIRM" else (decision.get("extraction") or pending["extraction"])
+        if not isinstance(extraction, dict):
+            extraction = pending["extraction"]
+        reply = str(decision.get("reply") or "Уточни, пожалуйста, правильно ли я распознал данные.")
+
+        if action == "CANCEL":
+            with db_connect() as conn:
+                conn.execute("update public.nutrition_import_pending set status='cancelled', updated_at=now() where id=%s", (pending["id"],))
+            await message.answer("Хорошо, этот скриншот не буду сохранять.")
+            return True
+
+        if action == "UPDATE":
+            with db_connect() as conn:
+                conn.execute("update public.nutrition_import_pending set extraction=%s, updated_at=now() where id=%s",
+                             (Jsonb(extraction), pending["id"]))
+            await message.answer(format_screenshot_extraction(extraction))
+            return True
+
+        if action == "QUESTION" or action == "UNCLEAR":
+            await message.answer(reply + "\n\nПока ничего не сохранено. Сначала нужно подтвердить распознавание.")
+            return True
+
+        if action != "CONFIRM":
+            await message.answer("Не совсем понял. Напиши, что нужно исправить, или подтверди, что всё распознано верно.")
+            return True
+
+        # Confirmation: analyze only the data the user has approved.
+        with db_connect() as conn:
+            profile, food_entries = load_nutrition_context(conn, telegram_user.id)
+        context = build_nutrition_context(profile, food_entries)
+        analysis_prompt = """
+Ты — нутрициологический помощник «Тарелки». Проанализируй ТОЛЬКО подтверждённые
+пользователем данные со скриншота и контекст профиля/дневника.
+Не добавляй отсутствующие блюда и цифры. Укажи, что можно понять о рационе,
+а что нельзя заключить по этому экрану. Не называй калорийность нормальной или
+избыточной без заданной персональной нормы и полного дневного итога.
+Не морализируй. Дай короткий конкретный вывод и одно реалистичное улучшение,
+только если оно действительно нужно. Отвечай по-русски.
+
+Контекст пользователя:
+""" + context + "\n\nПодтверждённые данные скриншота:\n" + json.dumps(extraction, ensure_ascii=False)
+        response = OpenAI(api_key=OPENAI_API_KEY).responses.create(
+            model="gpt-4o-mini", instructions=analysis_prompt,
+            input="Подтверждаю распознанные данные. Проанализируй их.", max_output_tokens=800,
+        )
+        analysis = response.output_text or "Не удалось подготовить анализ подтверждённых данных."
+        meals = [item for item in (extraction.get("meals") or []) if isinstance(item, dict)]
+        screenshot_date = None
+        try:
+            if extraction.get("screen_type") in ("single_meal", "daily_log", "daily_summary") and extraction.get("date"):
+                screenshot_date = date.fromisoformat(str(extraction["date"])[:10])
+        except ValueError:
+            screenshot_date = None
+
+        with db_connect() as conn:
+            if meals:
+                for index, meal in enumerate(meals):
+                    meal_name = meal.get("name") or "Блюдо со скриншота"
+                    stored = {
+                        "source": "nutrition_screenshot",
+                        "screen_type": extraction.get("screen_type"),
+                        "screen_date": extraction.get("date"),
+                        "meal": meal,
+                        "daily_totals": extraction.get("daily_totals") if index == 0 else None,
+                        "totals_scope": extraction.get("totals_scope"),
+                        "uncertain": extraction.get("uncertain", []),
+                    }
+                    conn.execute(
+                        """insert into public.food_entry
+                           (user_id, meal_type, detected_foods, original_analysis, ai_comment, consumed_at)
+                           values (%s,%s,%s,%s,%s,%s)""",
+                        (pending["user_id"], meal.get("meal_type") or "Импорт со скриншота",
+                         Jsonb(stored), Jsonb({"confirmed_screenshot": extraction}), analysis, screenshot_date),
+                    )
+            else:
+                stored = {"source": "nutrition_screenshot", "extraction": extraction}
+                conn.execute(
+                    """insert into public.food_entry
+                       (user_id, meal_type, detected_foods, original_analysis, ai_comment, consumed_at)
+                       values (%s,%s,%s,%s,%s,%s)""",
+                    (pending["user_id"], "Итог со скриншота", Jsonb(stored),
+                     Jsonb({"confirmed_screenshot": extraction}), analysis, screenshot_date),
+                )
+            conn.execute("update public.nutrition_import_pending set status='confirmed', updated_at=now() where id=%s", (pending["id"],))
+            save_telegram_chat_message(conn, telegram_user.id, "user", "Подтвердил данные со скриншота: " + json.dumps(extraction, ensure_ascii=False)[:8000])
+            save_telegram_chat_message(conn, telegram_user.id, "assistant", analysis)
+
+        await message.answer("Данные подтверждены и сохранены в дневник.\n\n" + analysis)
+        return True
+
+    except Exception as exc:
+        print(f"Nutrition screenshot confirmation error: {type(exc).__name__}: {exc}", flush=True)
+        await message.answer("Не получилось обработать ответ по скриншоту. Данные пока не сохранены. Попробуй ещё раз или повторно отправь изображение.")
+        return True
 
 
 async def process_nutrition_chat(
@@ -1223,424 +1714,6 @@ async def process_nutrition_chat(
         )
 
 
-
-def _moscow_today():
-    return datetime.now(ZoneInfo("Europe/Moscow")).date().isoformat()
-
-
-def _format_import_date(value):
-    try:
-        return date.fromisoformat(str(value)).strftime("%d.%m.%Y")
-    except Exception:
-        return str(value or "не определена")
-
-
-def _format_macro_value(value):
-    if value is None or value == "":
-        return None
-    try:
-        number = float(value)
-        return str(int(number)) if number.is_integer() else str(round(number, 2)).replace(".", ",")
-    except (TypeError, ValueError):
-        return str(value)
-
-
-def _food_field(food, *names):
-    for name in names:
-        if isinstance(food, dict) and food.get(name) is not None:
-            return food.get(name)
-    return None
-
-
-def _missing_macro_foods(data):
-    """Return products with at least one unreadable/missing macro value."""
-    missing = []
-    labels = (("protein_g", "Б"), ("fat_g", "Ж"), ("carbs_g", "У"))
-    for meal in data.get("meals") or []:
-        if not isinstance(meal, dict):
-            continue
-        for food in meal.get("foods") or []:
-            if not isinstance(food, dict):
-                continue
-            absent = [label for key, label in labels if _food_field(food, key) is None]
-            if absent:
-                missing.append({
-                    "name": str(_food_field(food, "name", "title") or "Продукт без названия"),
-                    "missing": absent,
-                })
-    return missing
-
-
-def _recalculate_meal_macro_totals(data):
-    """Recalculate meal B/F/C totals only when every listed food has that value."""
-    for meal in data.get("meals") or []:
-        foods = meal.get("foods") or []
-        if not foods or not all(isinstance(food, dict) for food in foods):
-            continue
-        for key in ("protein_g", "fat_g", "carbs_g"):
-            values = [_food_field(food, key) for food in foods]
-            if all(value is not None for value in values):
-                try:
-                    meal[key] = round(sum(float(value) for value in values), 2)
-                except (TypeError, ValueError):
-                    pass
-    return data
-
-
-def _meal_food_totals(meal):
-    foods = meal.get("foods") or []
-    if not isinstance(foods, list) or not foods or not all(isinstance(item, dict) for item in foods):
-        return None
-    totals = {"calories": 0.0, "protein_g": 0.0, "fat_g": 0.0, "carbs_g": 0.0}
-    seen = {key: False for key in totals}
-    for food in foods:
-        aliases = {
-            "calories": ("calories", "kcal"),
-            "protein_g": ("protein_g", "protein*g", "protein", "proteins"),
-            "fat_g": ("fat_g", "fat*g", "fat", "fats"),
-            "carbs_g": ("carbs_g", "carbs*g", "carbs", "carbohydrates"),
-        }
-        for key, names in aliases.items():
-            value = _food_field(food, *names)
-            if value is not None:
-                try:
-                    totals[key] += float(value)
-                    seen[key] = True
-                except (TypeError, ValueError):
-                    pass
-    return {key: (round(value, 2) if seen[key] else None) for key, value in totals.items()}
-
-
-def _render_import_preview(data):
-    selected_date = data.get("date") or _moscow_today()
-    date_source = data.get("date_source", "today_fallback")
-    if date_source == "screenshot":
-        date_note = "Дата и год распознаны на скриншоте."
-    elif date_source == "screenshot_no_year":
-        date_note = f"На скриншоте год не указан — использую текущий год ({date.fromisoformat(selected_date).year})."
-    elif date_source == "user":
-        date_note = "Дату исправили по твоему сообщению."
-    else:
-        date_note = "Дата на скриншоте не видна — использую сегодняшнюю дату по Москве."
-    lines = [f"📅 **Дата записей: {_format_import_date(selected_date)}**", date_note, "", "**Что я распознал:**"]
-    meals = data.get("meals") or []
-    if not meals:
-        lines.append("Не удалось уверенно выделить отдельные приёмы пищи.")
-    for i, meal in enumerate(meals, 1):
-        title = meal.get("name") or f"Приём пищи {i}"
-        portion = meal.get("portion")
-        meal_type = meal.get("meal_type")
-        heading = f"{i}. **{title}**"
-        meal_date = meal.get("date")
-        if meal_date and meal_date != selected_date:
-            heading += f" — {_format_import_date(meal_date)}"
-        if meal_type:
-            heading += f" ({meal_type})"
-        if portion:
-            heading += f" — {portion}"
-        lines.append(heading)
-        values = []
-        for key, label in (("calories", "ккал"), ("protein_g", "белки"), ("fat_g", "жиры"), ("carbs_g", "углеводы")):
-            value = _format_macro_value(meal.get(key))
-            if value is not None:
-                values.append(f"{label}: {value}" if key == "calories" else f"{label}: {value} г")
-        if values:
-            lines.append("   Итог приёма: " + " · ".join(values))
-        foods = meal.get("foods") or []
-        if foods:
-            lines.append("   **Продукты:**")
-            for food in foods:
-                if isinstance(food, dict):
-                    food_name = _food_field(food, "name", "title") or "Продукт без названия"
-                    food_values = []
-                    for key, label, aliases in (
-                        ("calories", "ккал", ("calories", "kcal")),
-                        ("protein_g", "Б", ("protein_g", "protein*g", "protein", "proteins")),
-                        ("fat_g", "Ж", ("fat_g", "fat*g", "fat", "fats")),
-                        ("carbs_g", "У", ("carbs_g", "carbs*g", "carbs", "carbohydrates")),
-                    ):
-                        value = _format_macro_value(_food_field(food, *aliases))
-                        if value is not None:
-                            food_values.append(f"{label} {value}" + (" г" if key != "calories" else ""))
-                    lines.append("   • " + str(food_name) + (" — " + ", ".join(food_values) if food_values else ""))
-                else:
-                    lines.append("   • " + str(food))
-        totals = _meal_food_totals(meal)
-        meal_calories = meal.get("calories")
-        if totals and meal_calories is not None and totals.get("calories") is not None:
-            try:
-                difference = round(float(meal_calories) - totals["calories"])
-                if abs(difference) > 5:
-                    lines.append(f"   ⚠️ Проверка: сумма калорий продуктов — {round(totals['calories'])} ккал, итог приёма — {round(float(meal_calories))} ккал. Разница {difference:+d} ккал. Нужно уточнить источник расхождения.")
-            except (TypeError, ValueError):
-                pass
-        if meal.get("uncertainty"):
-            lines.append("   ⚠️ Не уверен: " + str(meal["uncertainty"]))
-    if data.get("period_note"):
-        lines.extend(["", str(data["period_note"])])
-    missing = _missing_macro_foods(data)
-    if missing and not data.get("allow_missing_macros"):
-        lines.extend(["", "**Не вижу КБЖУ у некоторых продуктов:**"])
-        for item in missing:
-            lines.append(f"• {item['name']} — не хватает: {', '.join(item['missing'])}")
-        lines.extend([
-            "",
-            "Пришли отдельный скриншот с их пищевой ценностью или напиши значения текстом. Я добавлю их к соответствующим продуктам и пересчитаю показатели. Пока ничего не сохраняю."
-        ])
-    else:
-        if missing:
-            lines.extend(["", "ℹ️ Для некоторых продуктов КБЖУ так и не указаны — оставлю эти значения неизвестными."])
-        lines.extend(["", "Проверь дату, продукты и значения. Напиши, что исправить, или ответь **«Да»**, если всё верно. До подтверждения я ничего не сохраняю."])
-    return "\n".join(lines)
-
-
-def _normalize_import_dates(data):
-    """Use Moscow's current year when the screenshot shows day/month but no year."""
-    today = date.fromisoformat(_moscow_today())
-    raw_date = data.get("date")
-    year_visible = data.get("date_year_visible")
-    if raw_date:
-        parsed = date.fromisoformat(str(raw_date)).replace(year=today.year) if year_visible is False else date.fromisoformat(str(raw_date))
-        data["date"] = parsed.isoformat()
-        if year_visible is False and data.get("date_source") != "user":
-            data["date_source"] = "screenshot_no_year"
-        elif data.get("date_source") not in {"user", "today_fallback"}:
-            data["date_source"] = "screenshot"
-    else:
-        data["date"] = today.isoformat()
-        if data.get("date_source") != "user":
-            data["date_source"] = "today_fallback"
-    for meal in data.get("meals") or []:
-        if not isinstance(meal, dict):
-            continue
-        meal_raw_date = meal.get("date")
-        meal_year_visible = meal.get("date_year_visible", year_visible)
-        if meal_raw_date:
-            parsed_meal_date = date.fromisoformat(str(meal_raw_date))
-            if meal_year_visible is False:
-                parsed_meal_date = parsed_meal_date.replace(year=today.year)
-            meal["date"] = parsed_meal_date.isoformat()
-        else:
-            meal["date"] = data["date"]
-    return data
-
-
-def _extract_json(text):
-    text = (text or "").strip()
-    if text.startswith("```"):
-        text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.I)
-    start, end = text.find("{"), text.rfind("}")
-    if start < 0 or end <= start:
-        raise ValueError("AI did not return JSON")
-    return json.loads(text[start:end + 1])
-
-
-def _get_pending_import(conn, telegram_id):
-    return conn.execute(
-        """select id, user_id, extraction, status from public.nutrition_import_pending
-           where telegram_id=%s and status='pending'
-           order by created_at desc limit 1""",
-        (telegram_id,),
-    ).fetchone()
-
-
-async def begin_screenshot_import(message, image_bytes, image_content_type, existing_pending=None):
-    telegram_user = message.from_user
-    if telegram_user is None:
-        return
-    try:
-        encoded = base64.b64encode(image_bytes).decode("utf-8")
-        client = OpenAI(api_key=OPENAI_API_KEY)
-        response = client.responses.create(
-            model="gpt-4o-mini",
-            instructions=(
-                "Ты извлекаешь данные с изображения дневника питания. Верни только JSON без markdown. "
-                "Текущая дата по Москве: " + _moscow_today() + ". "
-                "Схема: {date: YYYY-MM-DD или null, date_year_visible: true/false, date_source: screenshot/screenshot_no_year/today_fallback, "
-                "period_note: строка или null, meals: [{date: YYYY-MM-DD или null, date_year_visible: true/false, name, meal_type, portion, "
-                "foods:[{name, calories, protein_g, fat_g, carbs_g, uncertainty}], calories, protein_g, fat_g, carbs_g, uncertainty}]}. "
-                "КРИТИЧЕСКИ ВАЖНО: никогда не определяй БЖУ по привычному порядку столбцов. В разных приложениях порядок разный. "
-                "Каждое число связывай только с его подписью/заголовком рядом с ним: белки/Б/protein, жиры/Ж/fat, углеводы/У/carbs, калории/ккал/kcal. "
-                "Сначала найди подписи столбцов или строк, затем прочитай число в соответствующем столбце/строке. "
-                "Если подписи не видны или связь числа с подписью неоднозначна, верни null для сомнительного показателя и объясни это в uncertainty. "
-                "Не переставляй значения местами и не угадывай по типичному составу продукта. "
-                "Учитывай только реально видимые данные. Не вычисляй и не угадывай числа. "
-                "Если на скриншоте видны день и месяц, но год не указан, date_year_visible=false и используй текущий год из даты по Москве, указанной выше. "
-                "Если год явно виден, date_year_visible=true. Если дата отсутствует или неразборчива, date=null и date_source=today_fallback. "
-                "Разделяй отдельные приёмы пищи, если они видны. Если скриншот охватывает несколько дат, укажи дату отдельно у каждого приёма. "
-                "В calories/protein_g/fat_g/carbs_g указывай ИТОГ приёма пищи только если он явно показан; foods содержит отдельные продукты и их собственные значения. "
-                "Не смешивай итоги приёма, итоги дня и отдельные продукты. Не превращай общий итог дня в отдельный приём пищи. "
-                "Если показан только итог за день без блюд, верни meals=[] и объясни это в period_note. "
-                "Числа возвращай числом, отсутствующие значения — null. Не добавляй сведения, которых нет на изображении. "
-                + ("Пользователь прислал ДОПОЛНИТЕЛЬНЫЙ скриншот к уже распознанному дневнику. Текущие данные: " + json.dumps(existing_pending["extraction"], ensure_ascii=False) + ". Сохрани все существующие даты, приёмы пищи, продукты и значения. Из нового изображения извлеки только видимые показатели и добавь их к соответствующим уже существующим продуктам по названию. Не заменяй и не удаляй прежние записи. Если продукт нельзя однозначно сопоставить, не присоединяй значения наугад — опиши неопределённость. Верни полный обновлённый JSON прежней схемы. " if existing_pending else "")
-            ),
-            input=[{"role":"user","content":[
-                {"type":"input_text","text":("Это дополнительный скриншот с КБЖУ к уже начатому импорту. Обнови существующие записи, не создавая новый приём пищи. " if existing_pending else "Извлеки дату, блюда, порции, калории и БЖУ с этого скриншота.")},
-                {"type":"input_image","image_url":f"data:{image_content_type};base64,{encoded}","detail":"auto"},
-            ]}],
-            max_output_tokens=1200,
-        )
-        data = _extract_json(response.output_text)
-        if existing_pending:
-            previous = existing_pending["extraction"]
-            had_missing_macros = bool(_missing_macro_foods(previous))
-            if not data.get("date"):
-                data["date"] = previous.get("date")
-                data["date_source"] = previous.get("date_source", "today_fallback")
-                data["date_year_visible"] = previous.get("date_year_visible")
-            if not isinstance(data.get("meals"), list) or not data.get("meals"):
-                data["meals"] = previous.get("meals", [])
-            if data.get("period_note") is None:
-                data["period_note"] = previous.get("period_note")
-            if previous.get("allow_missing_macros"):
-                data["allow_missing_macros"] = True
-        else:
-            had_missing_macros = False
-        if not isinstance(data.get("meals"), list):
-            data["meals"] = []
-        data = _normalize_import_dates(data)
-        if had_missing_macros and not _missing_macro_foods(data):
-            data = _recalculate_meal_macro_totals(data)
-        with db_connect() as conn:
-            user = conn.execute("select id from public.app_user where telegram_id=%s", (telegram_user.id,)).fetchone()
-            if user is None:
-                await message.answer("Сначала зарегистрируйся с помощью команды /start.")
-                return
-            if existing_pending:
-                conn.execute(
-                    """update public.nutrition_import_pending
-                       set extraction=%s, source_message_id=%s, updated_at=now()
-                       where id=%s and status='pending'""",
-                    (Jsonb(data), message.message_id, existing_pending["id"]),
-                )
-            else:
-                conn.execute(
-                    """update public.nutrition_import_pending set status='cancelled', updated_at=now()
-                       where telegram_id=%s and status='pending'""",
-                    (telegram_user.id,),
-                )
-                conn.execute(
-                    """insert into public.nutrition_import_pending
-                       (telegram_id, user_id, extraction, status, source_message_id, created_at, updated_at)
-                       values (%s,%s,%s,'pending',%s,now(),now())
-                       on conflict (telegram_id) do update set
-                         user_id=excluded.user_id, extraction=excluded.extraction,
-                         status='pending', source_message_id=excluded.source_message_id,
-                         created_at=now(), updated_at=now()""",
-                    (telegram_user.id, user["id"], Jsonb(data), message.message_id),
-                )
-        await message.answer(_render_import_preview(data), parse_mode="Markdown")
-    except Exception as exc:
-        print(f"Screenshot extraction error: {type(exc).__name__}: {exc}", flush=True)
-        await message.answer("Не получилось надёжно прочитать скриншот. Попробуй отправить изображение чётче.")
-
-
-async def handle_pending_screenshot_message(message):
-    telegram_user = message.from_user
-    if telegram_user is None or not message.text:
-        return False
-    text = message.text.strip()
-    try:
-        with db_connect() as conn:
-            pending = _get_pending_import(conn, telegram_user.id)
-        if pending is None:
-            return False
-        lowered = text.casefold().strip(".!?, ")
-        if lowered in {"нет", "отмена", "отменить", "не сохраняй", "cancel"}:
-            with db_connect() as conn:
-                conn.execute("update public.nutrition_import_pending set status='cancelled', updated_at=now() where id=%s", (pending["id"],))
-            await message.answer("Импорт скриншота отменён. В дневник ничего не добавлено.")
-            return True
-        data = pending["extraction"]
-        if lowered in {"пропустить", "оставить без бжу", "не знаю", "оставить как есть"}:
-            data["allow_missing_macros"] = True
-            with db_connect() as conn:
-                conn.execute("update public.nutrition_import_pending set extraction=%s, updated_at=now() where id=%s", (Jsonb(data), pending["id"]))
-            await message.answer(_render_import_preview(data), parse_mode="Markdown")
-            return True
-        confirmation = (
-            lowered in {"да", "верно", "правильно", "всё верно", "все верно", "подтверждаю", "сохраняй", "да, всё верно", "да все верно"}
-            or bool(re.fullmatch(r"да[!., ]*(всё|все)?[!., ]*(верно|правильно|так)?[!., ]*", lowered))
-        )
-        if confirmation:
-            if _missing_macro_foods(data) and not data.get("allow_missing_macros"):
-                await message.answer("Сначала пришли КБЖУ для перечисленных продуктов отдельным скриншотом или текстом. Если этих данных нет, напиши «Пропустить» — я оставлю их неизвестными.")
-                return True
-            meals = data.get("meals") or []
-            if not meals:
-                await message.answer("На скриншоте не удалось выделить отдельные приёмы пищи. Нечего добавлять в дневник. Можешь прислать скриншот с деталями блюд.")
-                return True
-            # The applied migration stores consumed_at as a DATE, without a time.
-            with db_connect() as conn:
-                for meal in meals:
-                    detected = {"source":"nutrition_screenshot", "date":data["date"], "meal":meal}
-                    raw_meal_type = str(meal.get("meal_type") or "").strip().lower()
-                    meal_type_map = {
-                        "breakfast": "breakfast", "завтрак": "breakfast",
-                        "lunch": "lunch", "обед": "lunch",
-                        "dinner": "dinner", "ужин": "dinner",
-                        "snack": "snack", "перекус": "snack",
-                        "other": "other", "другое": "other",
-                    }
-                    safe_meal_type = meal_type_map.get(raw_meal_type, "other")
-                    conn.execute(
-                        """insert into public.food_entry
-                           (user_id, meal_type, detected_foods, original_analysis, consumed_at)
-                           values (%s,%s,%s,%s,%s)""",
-                        (pending["user_id"], safe_meal_type, Jsonb(detected), Jsonb({"source":"nutrition_screenshot", "extraction":data}), date.fromisoformat(meal.get("date") or data["date"])),
-                    )
-                conn.execute("update public.nutrition_import_pending set status='confirmed', updated_at=now() where id=%s", (pending["id"],))
-            saved_dates = sorted({
-                date.fromisoformat(meal.get("date") or data["date"])
-                for meal in meals
-            })
-            if len(saved_dates) == 1:
-                saved_date_text = _format_import_date(saved_dates[0].isoformat())
-            else:
-                saved_date_text = ", ".join(_format_import_date(item.isoformat()) for item in saved_dates)
-            await message.answer(f"Готово! Добавил {len(meals)} запис(ей) в дневник за {saved_date_text}. Теперь учту эти данные в разговоре.")
-            summary = "Подтверждённые данные из скриншота дневника питания за " + _format_import_date(data["date"]) + ":\n" + json.dumps(meals, ensure_ascii=False) + "\nПроанализируй данные с учётом моего профиля и истории дневника. Не выдумывай калории и БЖУ сверх переданных данных."
-            await process_nutrition_chat(message, summary)
-            return True
-        # Treat any other text as a correction; ask the model to update the structured extraction.
-        data = pending["extraction"]
-        had_missing_macros = bool(_missing_macro_foods(data))
-        client = OpenAI(api_key=OPENAI_API_KEY)
-        response = client.responses.create(
-            model="gpt-4o-mini",
-            instructions=(
-                "Обнови JSON распознавания дневника питания по исправлению пользователя. "
-                "Сохрани прежние данные, если пользователь их не меняет. Не придумывай факты. "
-                "Не меняй местами белки, жиры и углеводы: используй только семантические подписи показателей. "
-                "Если пользователь явно меняет дату, обнови date и date_source='user'. "
-                "Верни только JSON с полями date, date_year_visible, date_source, period_note, meals. "
-                "В meals используй поля date, date_year_visible, name, meal_type, portion, foods:[{name, calories, protein_g, fat_g, carbs_g, uncertainty}], calories, protein_g, fat_g, carbs_g, uncertainty."
-            ),
-            input="Текущие данные: " + json.dumps(data, ensure_ascii=False) + "\nИсправление пользователя: " + text,
-            max_output_tokens=1200,
-        )
-        updated = _extract_json(response.output_text)
-        if not updated.get("date"):
-            updated["date"] = data.get("date") or _moscow_today()
-            updated["date_source"] = data.get("date_source", "today_fallback")
-            updated["date_year_visible"] = data.get("date_year_visible")
-        elif updated.get("date") != data.get("date"):
-            updated["date_source"] = "user"
-            updated["date_year_visible"] = True
-        if not isinstance(updated.get("meals"), list):
-            updated["meals"] = data.get("meals", [])
-        updated = _normalize_import_dates(updated)
-        if had_missing_macros and not _missing_macro_foods(updated):
-            updated = _recalculate_meal_macro_totals(updated)
-        with db_connect() as conn:
-            conn.execute("update public.nutrition_import_pending set extraction=%s, updated_at=now() where id=%s", (Jsonb(updated), pending["id"]))
-        await message.answer(_render_import_preview(updated), parse_mode="Markdown")
-        return True
-    except Exception as exc:
-        print(f"Pending screenshot handling error: {type(exc).__name__}: {exc}", flush=True)
-        await message.answer("Не получилось обработать исправление. Попробуй сформулировать его короче.")
-        return True
-
 @router.message(lambda message: bool(message.photo) or bool(message.document))
 async def process_bot_image(message: types.Message, state: FSMContext):
     if await state.get_state() is not None:
@@ -1716,7 +1789,7 @@ async def process_bot_image(message: types.Message, state: FSMContext):
             "Определи тип изображения. Верни строго одно значение: "
             "MEAL_PHOTO — фотография готовой еды или продуктов; "
             "NUTRITION_SCREENSHOT — скриншот приложения учёта питания, "
-            "дневника еды, таблицы или экрана с калориями/БЖУ, пищевой ценностью продукта; "
+            "дневника еды, калорий или БЖУ; "
             "OTHER — всё остальное. Не объясняй ответ. "
             f"Подпись пользователя: {caption or 'нет'}"
         )
@@ -1748,10 +1821,30 @@ async def process_bot_image(message: types.Message, state: FSMContext):
             image_kind = "OTHER"
 
         if image_kind == "NUTRITION_SCREENSHOT":
-            existing_pending = None
+            telegram_user = message.from_user
+            if telegram_user is None:
+                return
             with db_connect() as conn:
-                existing_pending = _get_pending_import(conn, message.from_user.id)
-            await begin_screenshot_import(message, image_bytes, image_content_type, existing_pending=existing_pending)
+                db_user = conn.execute(
+                    "select id from public.app_user where telegram_id=%s",
+                    (telegram_user.id,),
+                ).fetchone()
+            if db_user is None:
+                await message.answer("Сначала зарегистрируйся с помощью команды /start.")
+                return
+            extraction = extract_nutrition_screenshot(image_bytes, image_content_type, caption)
+            with db_connect() as conn:
+                conn.execute(
+                    """insert into public.nutrition_import_pending
+                       (telegram_id, user_id, extraction, status, source_message_id, updated_at)
+                       values (%s,%s,%s,'pending',%s,now())
+                       on conflict (telegram_id) do update set
+                         user_id=excluded.user_id, extraction=excluded.extraction,
+                         status='pending', source_message_id=excluded.source_message_id,
+                         updated_at=now()""",
+                    (telegram_user.id, db_user["id"], Jsonb(extraction), message.message_id),
+                )
+            await message.answer(format_screenshot_extraction(extraction))
             return
 
         if image_kind != "MEAL_PHOTO":
@@ -1767,7 +1860,7 @@ async def process_bot_image(message: types.Message, state: FSMContext):
             )
             return
 
-        prompt = FOOD_ANALYSIS_PROMPT
+        prompt = FOOD_ANALYSIS_PROMPT + BUDDY_STYLE
         if caption:
             prompt += "\\n\\nКомментарий пользователя к фотографии: " + caption
 
@@ -1837,37 +1930,40 @@ async def process_bot_image(message: types.Message, state: FSMContext):
             user_id = db_user["id"]
             photo_path = f"{user_id}/{uuid.uuid4()}.{extension}"
 
+            # ВАЖНО: больше не пишем в дневник сразу.
+            # Складываем разбор в «ожидание подтверждения» — запись появится,
+            # только когда человек нажмёт «Всё верно».
+            extraction = {
+                "kind": "meal_photo",
+                "analysis": analysis,
+                "balance_score": balance_score,
+                "photo_path": photo_path,
+                "caption": caption or "",
+                "correction": "",
+            }
+            conn.execute(
+                """insert into public.nutrition_import_pending
+                   (telegram_id, user_id, extraction, status, source_message_id, updated_at)
+                   values (%s,%s,%s,'pending',%s,now())
+                   on conflict (telegram_id) do update set
+                     user_id=excluded.user_id, extraction=excluded.extraction,
+                     status='pending', source_message_id=excluded.source_message_id,
+                     updated_at=now()""",
+                (telegram_user.id, user_id, Jsonb(extraction), message.message_id),
+            )
+
+        # Фото уже скачано — грузим в хранилище сразу, чтобы не тянуть заново.
+        try:
             supabase.storage.from_("food-photos").upload(
                 photo_path,
                 image_bytes,
                 {"content-type": image_content_type},
             )
+        except Exception as upload_exc:
+            print(f"Food photo upload warn: {type(upload_exc).__name__}: {upload_exc}", flush=True)
 
-            conn.execute(
-                """
-                insert into public.food_entry (
-                    user_id, photo_url, original_analysis, balance_score, ai_comment
-                )
-                values (%s, %s, %s, %s, %s)
-                """,
-                (
-                    user_id,
-                    photo_path,
-                    Jsonb({"text": analysis}),
-                    balance_score,
-                    analysis,
-                ),
-            )
+        await message.answer(analysis, reply_markup=meal_confirmation_keyboard())
 
-            history_user_text = caption or "[Пользователь отправил фото приёма пищи]"
-            save_telegram_chat_message(
-                conn, telegram_user.id, "user", history_user_text
-            )
-            save_telegram_chat_message(
-                conn, telegram_user.id, "assistant", analysis
-            )
-
-        await message.answer(analysis)
 
     except Exception as exc:
         print(
@@ -2154,7 +2250,8 @@ async def process_food_text(message: types.Message, state: FSMContext):
     if not user_text:
         return
 
-    if await handle_pending_screenshot_message(message):
+    # A pending screenshot confirmation takes precedence over normal chat/food routing.
+    if await handle_pending_nutrition_reply(message, user_text):
         return
 
     profile_question = re.search(
@@ -2266,7 +2363,7 @@ CLARIFY — намерение действительно непонятно.
     await message.answer("Принял! Сейчас разберусь, что у тебя было на тарелке.")
 
     try:
-        prompt = FOOD_ANALYSIS_PROMPT
+        prompt = FOOD_ANALYSIS_PROMPT + BUDDY_STYLE
 
         client = OpenAI(api_key=OPENAI_API_KEY)
 
@@ -2367,6 +2464,161 @@ CLARIFY — намерение действительно непонятно.
             "Анализ готов, но не удалось сохранить его в дневник. "
             "Попробуй позже."
         )
+
+def _weekly_report_period_moscow():
+    now_local = datetime.now(ZoneInfo("Europe/Moscow"))
+    week_start = now_local.date() - timedelta(days=now_local.weekday())
+    week_end = week_start + timedelta(days=6)
+    return week_start, week_end
+
+
+def _weekly_report_text(profile: dict, entries: list, week_start: date, week_end: date) -> str:
+    if not entries:
+        return (
+            f"Итоги недели {week_start:%d.%m}–{week_end:%d.%m}\n\n"
+            "В дневнике пока нет записей за эту неделю. Поэтому я не могу оценить, "
+            "насколько регулярно получалось питаться и как складывалась калорийность. "
+            "Это не означает, что неделя прошла плохо — просто мне не хватает данных."
+        )
+
+    entries_payload = []
+    scores = []
+    dates_seen = set()
+    daily_calories = {}
+    for row in entries:
+        consumed = row.get("consumed_at") or row.get("created_at")
+        if hasattr(consumed, "date"):
+            consumed_day = consumed.date() if isinstance(consumed, datetime) else consumed
+        else:
+            try:
+                consumed_day = date.fromisoformat(str(consumed)[:10])
+            except Exception:
+                consumed_day = None
+        if consumed_day:
+            dates_seen.add(consumed_day)
+        if row.get("balance_score") is not None:
+            scores.append(float(row["balance_score"]))
+        foods = row.get("detected_foods") or {}
+        if isinstance(foods, dict) and foods.get("source") == "nutrition_screenshot":
+            totals = foods.get("daily_totals") or (foods.get("extraction") or {}).get("daily_totals") or {}
+            scope = foods.get("totals_scope") or (foods.get("extraction") or {}).get("totals_scope")
+            kcal = totals.get("calories_kcal") if isinstance(totals, dict) else None
+            if kcal is not None and scope == "daily" and consumed_day:
+                daily_calories[consumed_day.isoformat()] = kcal
+        detail = row.get("corrected_analysis") or row.get("user_correction") or row.get("ai_comment") or row.get("original_analysis") or foods
+        entries_payload.append({"date": str(consumed_day) if consumed_day else None,
+                                "meal_type": row.get("meal_type"), "entry": detail})
+
+    summary = [f"Итоги недели {week_start:%d.%m}–{week_end:%d.%m}",
+               f"В дневнике {len(entries)} записей за {len(dates_seen)} календарных дней.",
+               "Записи показывают только то, что было внесено в дневник, а не обязательно весь рацион."]
+    if scores:
+        summary.append(f"Средняя оценка записанных блюд: {sum(scores)/len(scores):.1f}/10 (по {len(scores)} оценённым записям).")
+    if daily_calories:
+        vals = list(daily_calories.values())
+        summary.append(f"В скриншотах есть явные дневные итоги калорий за {len(vals)} дней; среднее по этим дням — {sum(vals)/len(vals):.0f} ккал.")
+    else:
+        summary.append("Полных дневных итогов калорий в подтверждённых записях за неделю нет.")
+    summary.append("Персональная норма калорий в профиле не задана, поэтому я не буду объявлять калорийность нормальной или избыточной.")
+
+    if OPENAI_API_KEY:
+        try:
+            prompt = """
+Составь короткий еженедельный отчёт нутрициолога на русском языке.
+Используй только переданные записи дневника. Не выдавай число записей за полный рацион.
+Отметь один-два наблюдаемых успеха/положительных момента и одну возможную зону внимания,
+только если они реально подтверждаются данными. Не ругай пользователя и не морализируй.
+Не оценивай калорийность как нормальную/избыточную без персональной нормы и полных данных.
+Не придумывай продукты, регулярность или выводы о здоровье. 3–5 коротких предложений.
+"""
+            ai = OpenAI(api_key=OPENAI_API_KEY).responses.create(
+                model="gpt-4o-mini", instructions=prompt,
+                input=json.dumps({"profile_goal": profile.get("goal"),
+                                 "week": [str(week_start), str(week_end)],
+                                 "entries": entries_payload}, ensure_ascii=False, default=str),
+                max_output_tokens=450,
+            )
+            if ai.output_text:
+                summary.append("\n" + ai.output_text.strip())
+        except Exception as exc:
+            print(f"Weekly report AI summary error: {type(exc).__name__}: {exc}", flush=True)
+    return "\n\n".join(summary)
+
+
+@app.post("/internal/weekly-report")
+async def send_weekly_reports(x_weekly_report_token: str = Header(default="", alias="X-Weekly-Report-Token")):
+    if not WEEKLY_REPORT_TOKEN or not hmac.compare_digest(x_weekly_report_token, WEEKLY_REPORT_TOKEN):
+        raise HTTPException(status_code=403, detail="Invalid weekly report token")
+    if bot is None:
+        raise HTTPException(status_code=503, detail="Telegram bot is not configured")
+
+    week_start, week_end = _weekly_report_period_moscow()
+    sent = 0
+    skipped = 0
+    errors = 0
+    with db_connect() as conn:
+        users = conn.execute(
+            "select id, telegram_id, gender, height_cm, current_weight_kg, target_weight_kg, goal from public.app_user where telegram_id is not null"
+        ).fetchall()
+
+    for profile in users:
+        try:
+            # A unique log row prevents duplicate reports if the cron request is repeated.
+            with db_connect() as conn:
+                claim = conn.execute(
+                    """insert into public.weekly_report_log (user_id, week_start, status, started_at)
+                       values (%s,%s,'processing',now())
+                       on conflict (user_id, week_start) do nothing returning id""",
+                    (profile["id"], week_start),
+                ).fetchone()
+                if claim is None:
+                    stale = conn.execute(
+                        """update public.weekly_report_log set status='processing', started_at=now(), error=null
+                           where user_id=%s and week_start=%s
+                             and (status='failed' or (status='processing' and started_at < now() - interval '30 minutes'))
+                           returning id""",
+                        (profile["id"], week_start),
+                    ).fetchone()
+                    if stale is None:
+                        skipped += 1
+                        continue
+
+                entries = conn.execute(
+                    """select created_at, consumed_at, meal_type, detected_foods,
+                              original_analysis, user_correction, corrected_analysis,
+                              balance_score, ai_comment
+                       from public.food_entry
+                       where user_id=%s and (
+                           (coalesce(detected_foods->>'source','') = 'nutrition_screenshot' and consumed_at between %s and %s)
+                           or (coalesce(detected_foods->>'source','') <> 'nutrition_screenshot'
+                               and created_at::date between %s and %s)
+                       )
+                       order by coalesce(consumed_at, created_at::date), created_at""",
+                    (profile["id"], week_start, week_end, week_start, week_end),
+                ).fetchall()
+            report = _weekly_report_text(profile, entries, week_start, week_end)
+            await bot.send_message(profile["telegram_id"], report)
+            with db_connect() as conn:
+                conn.execute(
+                    "update public.weekly_report_log set status='sent', sent_at=now(), error=null where user_id=%s and week_start=%s",
+                    (profile["id"], week_start),
+                )
+            sent += 1
+        except Exception as exc:
+            errors += 1
+            print(f"Weekly report send error for user {profile.get('id')}: {type(exc).__name__}: {exc}", flush=True)
+            try:
+                with db_connect() as conn:
+                    conn.execute(
+                        "update public.weekly_report_log set status='failed', error=%s where user_id=%s and week_start=%s",
+                        (str(exc)[:1000], profile["id"], week_start),
+                    )
+            except Exception:
+                pass
+
+    return {"ok": True, "week_start": str(week_start), "week_end": str(week_end),
+            "sent": sent, "skipped": skipped, "errors": errors}
+
 
 dp.include_router(router)
 @app.on_event("startup")
