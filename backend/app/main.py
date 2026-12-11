@@ -1,9 +1,11 @@
 from fastapi.middleware.cors import CORSMiddleware
+import asyncio
 import base64
 from openai import OpenAI
 from supabase import create_client
 import hashlib
 import hmac
+import itertools
 import json
 import os
 import re
@@ -1122,16 +1124,93 @@ def format_screenshot_extraction(data: dict) -> str:
     if notes:
         lines.append("\nПримечание: " + "; ".join(map(str, notes)))
 
-    lines.append("\nВсё распознано правильно? Если нет — напиши, что исправить или добавить. "
-                 "В дневник я сохраню данные только после твоего подтверждения.")
+    lines.append("\nВсё распознано правильно? Нажми «✅ Всё верно» — или «✏️ Поправить» и напиши, "
+                 "что исправить. В дневник данные попадут только после подтверждения.")
     return "\n".join(lines)
+
+
+def _kcal_from_macros(protein, fat, carbs):
+    return 4 * protein + 9 * fat + 4 * carbs
+
+
+def _fix_item_macros(item: dict) -> bool:
+    """Если модель перепутала столбцы БЖУ — исправляем по калорийности."""
+    if not isinstance(item, dict):
+        return False
+    try:
+        kcal = float(item.get("calories_kcal"))
+        p = float(item.get("protein_g"))
+        f = float(item.get("fat_g"))
+        c = float(item.get("carbs_g"))
+    except (TypeError, ValueError):
+        return False
+    if kcal <= 0 or min(p, f, c) < 0:
+        return False
+
+    current_error = abs(_kcal_from_macros(p, f, c) - kcal)
+    best_error, best_values = current_error, (p, f, c)
+    for perm in itertools.permutations((p, f, c)):
+        error = abs(_kcal_from_macros(*perm) - kcal)
+        if error < best_error:
+            best_error, best_values = error, perm
+
+    # меняем только если другой вариант почти идеально сходится с калориями
+    if best_values == (p, f, c):
+        return False
+    if best_error > max(6.0, kcal * 0.03):
+        return False
+    if current_error < best_error * 2.5:
+        return False
+
+    item["protein_g"], item["fat_g"], item["carbs_g"] = best_values
+    return True
+
+
+def fix_extraction_macros(data: dict) -> list:
+    """Проходит по блюдам и итогам, чинит перепутанные БЖУ. Возвращает имена, где чинил."""
+    fixed = []
+    if not isinstance(data, dict):
+        return fixed
+    for meal in data.get("meals") or []:
+        if _fix_item_macros(meal):
+            fixed.append(str(meal.get("name") or "блюдо"))
+    totals = data.get("daily_totals")
+    if isinstance(totals, dict) and _fix_item_macros(totals):
+        fixed.append("итог")
+    if fixed:
+        notes = data.get("notes")
+        if not isinstance(notes, list):
+            notes = [] if not notes else [str(notes)]
+        notes.append("Порядок БЖУ проверил по калорийности: " + ", ".join(fixed))
+        data["notes"] = notes
+    return fixed
+
 
 
 def extract_nutrition_screenshot(image_bytes: bytes, image_content_type: str, caption: str = "") -> dict:
     encoded = base64.b64encode(image_bytes).decode("utf-8")
     prompt = """
-Ты извлекаешь данные со скриншота приложения учёта питания (например, FatSecret).
-Верни только JSON-объект без Markdown и пояснений со следующими ключами:
+Ты извлекаешь данные со скриншота приложения учёта питания (FatSecret, MyFitnessPal, Lifesum или похожего).
+
+САМОЕ ВАЖНОЕ — НЕ ПУТАТЬ БЕЛКИ, ЖИРЫ И УГЛЕВОДЫ.
+В этих приложениях под названием продукта числа идут в таком порядке:
+  1) калории, ккал
+  2) ЖИРЫ, г
+  3) УГЛЕВОДЫ, г
+  4) БЕЛКИ, г
+Если рядом с числом есть подпись (Ж / У / Б, Fat / Carbs / Protein, «жиров», «углеводов», «белка») — верь подписи, она главнее порядка.
+
+ОБЯЗАТЕЛЬНАЯ САМОПРОВЕРКА для каждого блюда и для итогов:
+  4 x белки + 9 x жиры + 4 x углеводы должно быть примерно равно калориям (допуск 10%).
+  Если сумма сильно меньше или сильно больше калорий — ты перепутал столбцы. Переставь значения и посчитай снова.
+  Возвращай тот вариант, где сходится.
+
+Пример:
+  «Lay's Чипсы, 33 г ... 176 ккал ... 10.5 ... 17.4 ... 2.0»
+  Проверка: 4 x 2.0 + 9 x 10.5 + 4 x 17.4 = 173, это ~176. Сходится.
+  Значит белки 2.0, жиры 10.5, углеводы 17.4 — именно в таком порядке, а не наоборот.
+
+Верни ТОЛЬКО JSON-объект без Markdown и пояснений:
 {
   "screen_type": "single_meal|daily_log|daily_summary|weekly_summary|unknown",
   "date": "YYYY-MM-DD или null",
@@ -1154,6 +1233,11 @@ def extract_nutrition_screenshot(image_bytes: bytes, image_content_type: str, ca
 - Если дата не видна, date=null.
 - Не превращай недельные/дневные суммы в отдельные блюда.
 - Если видны блюда без чисел, сохраняй названия и порции, а числовые поля оставляй null.
+- Если пришлось переставить БЖУ местами, напиши об этом в notes одной короткой фразой.
+- Если дневной итог на экране не совпадает с суммой видимых блюд, значит часть блюд просто не попала в кадр.
+  Не подгоняй числа: покажи и блюда, и итог как есть, а в notes одной фразой предупреди об этом.
+- Порцию пиши ровно как на экране: «33 г», «1 порция (250 г)» и так далее.
+- Если видно только число и месяц без года, не придумывай год: date=null, а саму дату с экрана напиши в notes.
 """
     if caption:
         prompt += "\nПодпись пользователя к изображению: " + caption[:1000]
@@ -1171,6 +1255,10 @@ def extract_nutrition_screenshot(image_bytes: bytes, image_content_type: str, ca
     data.setdefault("daily_totals", {})
     data.setdefault("uncertain", [])
     data.setdefault("notes", [])
+    try:
+        fix_extraction_macros(data)
+    except Exception as exc:
+        print(f"Macro fix warn: {type(exc).__name__}: {exc}", flush=True)
     return data
 
 
@@ -1210,15 +1298,17 @@ BUDDY_STYLE = """--- ТОН ОБЩЕНИЯ ---
 # после того, как человек нажал «Всё верно».
 
 
-def meal_confirmation_keyboard():
+def meal_confirmation_keyboard(pending_id=None):
+    """Кнопки с id записи: нажатие на старое сообщение не подтвердит новое фото."""
+    suffix = f":{pending_id}" if pending_id is not None else ""
     return types.InlineKeyboardMarkup(
         inline_keyboard=[
             [
-                types.InlineKeyboardButton(text="✅ Всё верно", callback_data="meal:ok"),
-                types.InlineKeyboardButton(text="✏️ Поправить", callback_data="meal:edit"),
+                types.InlineKeyboardButton(text="✅ Всё верно", callback_data="meal:ok" + suffix),
+                types.InlineKeyboardButton(text="✏️ Поправить", callback_data="meal:edit" + suffix),
             ],
             [
-                types.InlineKeyboardButton(text="🗑 Отменить", callback_data="meal:cancel"),
+                types.InlineKeyboardButton(text="🗑 Отменить", callback_data="meal:cancel" + suffix),
             ],
         ]
     )
@@ -1332,9 +1422,80 @@ async def handle_pending_meal_text(message: types.Message, user_text: str, pendi
 
     await message.answer(
         "Поправил, теперь так:\n\n" + updated["analysis"],
-        reply_markup=meal_confirmation_keyboard(),
+        reply_markup=meal_confirmation_keyboard(pending["id"]),
     )
     return True
+
+
+def save_confirmed_screenshot(telegram_id: int, user_id: int, extraction: dict) -> str:
+    """Записывает в дневник данные скриншота, подтверждённые кнопкой."""
+    meals = [item for item in (extraction.get("meals") or []) if isinstance(item, dict)]
+    screenshot_date = None
+    try:
+        if extraction.get("date"):
+            screenshot_date = date.fromisoformat(str(extraction["date"])[:10])
+    except ValueError:
+        screenshot_date = None
+
+    totals = extraction.get("daily_totals") or {}
+    total_kcal = totals.get("calories_kcal")
+    if total_kcal is None and meals:
+        total_kcal = sum(float(m.get("calories_kcal") or 0) for m in meals)
+
+    lines = ["Записал в дневник \u2705"]
+    for meal in meals:
+        kcal = meal.get("calories_kcal")
+        name = meal.get("name") or "Блюдо"
+        if kcal is None:
+            lines.append(f"• {name}")
+        else:
+            lines.append(f"• {name} — {round(float(kcal))} ккал")
+    if total_kcal:
+        lines.append(f"\nИтого примерно {round(float(total_kcal))} ккал.")
+    if totals.get("protein_g") is not None and totals.get("fat_g") is not None and totals.get("carbs_g") is not None:
+        lines.append(
+            f"Б/Ж/У: {totals['protein_g']} / {totals['fat_g']} / {totals['carbs_g']} г."
+        )
+
+    with db_connect() as conn:
+        if meals:
+            for index, meal in enumerate(meals):
+                stored = {
+                    "source": "nutrition_screenshot",
+                    "screen_type": extraction.get("screen_type"),
+                    "screen_date": extraction.get("date"),
+                    "meal": meal,
+                    "daily_totals": extraction.get("daily_totals") if index == 0 else None,
+                    "totals_scope": extraction.get("totals_scope"),
+                    "uncertain": extraction.get("uncertain", []),
+                }
+                conn.execute(
+                    """insert into public.food_entry
+                       (user_id, meal_type, detected_foods, original_analysis, ai_comment, consumed_at)
+                       values (%s,%s,%s,%s,%s,%s)""",
+                    (user_id, meal.get("meal_type") or "Импорт со скриншота",
+                     Jsonb(stored), Jsonb({"confirmed_screenshot": extraction}),
+                     "Подтверждено кнопкой в Telegram", screenshot_date),
+                )
+        else:
+            stored = {"source": "nutrition_screenshot", "extraction": extraction}
+            conn.execute(
+                """insert into public.food_entry
+                   (user_id, meal_type, detected_foods, original_analysis, ai_comment, consumed_at)
+                   values (%s,%s,%s,%s,%s,%s)""",
+                (user_id, "Итог со скриншота", Jsonb(stored),
+                 Jsonb({"confirmed_screenshot": extraction}),
+                 "Подтверждено кнопкой в Telegram", screenshot_date),
+            )
+        conn.execute(
+            "update public.nutrition_import_pending set status='confirmed', updated_at=now() where id=%s",
+            (extraction.get("_pending_id"),),
+        )
+        save_telegram_chat_message(
+            conn, telegram_id, "user",
+            "Подтвердил данные со скриншота кнопкой: " + json.dumps(extraction, ensure_ascii=False)[:8000],
+        )
+    return "\n".join(lines)
 
 
 @router.callback_query(lambda call: bool(call.data) and call.data.startswith("meal:"))
@@ -1354,13 +1515,26 @@ async def on_meal_confirmation_button(callback: types.CallbackQuery):
             pass
         return
 
-    action = (callback.data or "").split(":", 1)[-1]
+    parts = (callback.data or "").split(":")
+    action = parts[1] if len(parts) > 1 else ""
+    token = parts[2] if len(parts) > 2 else ""
+
+    if token and str(pending["id"]) != token:
+        await callback.answer("Это фото уже неактуально — пришли его заново.", show_alert=True)
+        try:
+            await callback.message.edit_reply_markup(reply_markup=None)
+        except Exception:
+            pass
+        return
 
     if action == "ok":
         extraction = dict(pending["extraction"])
         extraction["_pending_id"] = pending["id"]
         try:
-            analysis = save_confirmed_meal(callback.from_user.id, pending["user_id"], extraction)
+            if extraction.get("kind") == "meal_photo":
+                analysis = save_confirmed_meal(callback.from_user.id, pending["user_id"], extraction)
+            else:
+                analysis = save_confirmed_screenshot(callback.from_user.id, pending["user_id"], extraction)
         except Exception as exc:
             print(f"Meal confirm error: {type(exc).__name__}: {exc}", flush=True)
             await callback.answer("Не получилось записать", show_alert=True)
@@ -1455,7 +1629,10 @@ CONFIRM разрешён ТОЛЬКО если пользователь явно
             with db_connect() as conn:
                 conn.execute("update public.nutrition_import_pending set extraction=%s, updated_at=now() where id=%s",
                              (Jsonb(extraction), pending["id"]))
-            await message.answer(format_screenshot_extraction(extraction))
+            await message.answer(
+                format_screenshot_extraction(extraction),
+                reply_markup=meal_confirmation_keyboard(pending["id"]),
+            )
             return True
 
         if action == "QUESTION" or action == "UNCLEAR":
@@ -1714,6 +1891,26 @@ async def process_nutrition_chat(
         )
 
 
+def _norm_words(text: str) -> str:
+    return re.sub(r"\s+", " ", (text or "")).strip().lower()
+
+
+def dedupe_analysis(text: str) -> str:
+    """Убирает повтор одного и того же разбора внутри одного ответа."""
+    if not text:
+        return text
+    cleaned = text.strip()
+    parts = re.split(r"(?=Оценка\s*:)", cleaned)
+    if len(parts) >= 3:
+        head = parts[0].strip()
+        first = parts[1].strip()
+        rest = [p.strip() for p in parts[2:]]
+        key = _norm_words(first)[:120]
+        if key and all(_norm_words(p)[:120] == key for p in rest):
+            return (head + "\n\n" + first).strip()
+    return cleaned
+
+
 @router.message(lambda message: bool(message.photo) or bool(message.document))
 async def process_bot_image(message: types.Message, state: FSMContext):
     if await state.get_state() is not None:
@@ -1805,7 +2002,7 @@ async def process_bot_image(message: types.Message, state: FSMContext):
                     {
                         "type": "input_image",
                         "image_url": f"data:{image_content_type};base64,{encoded_image}",
-                        "detail": "auto",
+                        "detail": "low",
                     },
                 ],
             }],
@@ -1834,17 +2031,19 @@ async def process_bot_image(message: types.Message, state: FSMContext):
                 return
             extraction = extract_nutrition_screenshot(image_bytes, image_content_type, caption)
             with db_connect() as conn:
-                conn.execute(
+                pending_row = conn.execute(
                     """insert into public.nutrition_import_pending
                        (telegram_id, user_id, extraction, status, source_message_id, updated_at)
                        values (%s,%s,%s,'pending',%s,now())
                        on conflict (telegram_id) do update set
                          user_id=excluded.user_id, extraction=excluded.extraction,
                          status='pending', source_message_id=excluded.source_message_id,
-                         updated_at=now()""",
+                         updated_at=now()
+                       returning id""",
                     (telegram_user.id, db_user["id"], Jsonb(extraction), message.message_id),
-                )
-            await message.answer(format_screenshot_extraction(extraction))
+                ).fetchone()
+                pending_id = pending_row["id"] if pending_row else None
+            await message.answer(format_screenshot_extraction(extraction), reply_markup=meal_confirmation_keyboard(pending_id))
             return
 
         if image_kind != "MEAL_PHOTO":
@@ -1881,7 +2080,7 @@ async def process_bot_image(message: types.Message, state: FSMContext):
             max_output_tokens=550,
         )
 
-        analysis = response.output_text
+        analysis = dedupe_analysis(response.output_text)
         if not analysis:
             raise ValueError("Empty AI response")
 
@@ -1941,16 +2140,18 @@ async def process_bot_image(message: types.Message, state: FSMContext):
                 "caption": caption or "",
                 "correction": "",
             }
-            conn.execute(
+            pending_row = conn.execute(
                 """insert into public.nutrition_import_pending
                    (telegram_id, user_id, extraction, status, source_message_id, updated_at)
                    values (%s,%s,%s,'pending',%s,now())
                    on conflict (telegram_id) do update set
                      user_id=excluded.user_id, extraction=excluded.extraction,
                      status='pending', source_message_id=excluded.source_message_id,
-                     updated_at=now()""",
+                     updated_at=now()
+                   returning id""",
                 (telegram_user.id, user_id, Jsonb(extraction), message.message_id),
-            )
+            ).fetchone()
+            pending_id = pending_row["id"] if pending_row else None
 
         # Фото уже скачано — грузим в хранилище сразу, чтобы не тянуть заново.
         try:
@@ -1962,7 +2163,7 @@ async def process_bot_image(message: types.Message, state: FSMContext):
         except Exception as upload_exc:
             print(f"Food photo upload warn: {type(upload_exc).__name__}: {upload_exc}", flush=True)
 
-        await message.answer(analysis, reply_markup=meal_confirmation_keyboard())
+        await message.answer(analysis, reply_markup=meal_confirmation_keyboard(pending_id))
 
 
     except Exception as exc:
@@ -2639,24 +2840,83 @@ async def setup_telegram_webhook():
 
     print("Telegram webhook configured", flush=True)
 
+# ==================== WEBHOOK: ОТВЕЧАЕМ СРАЗУ, РАБОТАЕМ В ФОНЕ ====================
+# Раньше вся обработка шла внутри HTTP-запроса. Telegram ждёт ответ около 60 секунд,
+# и если бот не успел (медленная модель, холодный старт Render) — присылает ТО ЖЕ
+# сообщение ещё раз. Отсюда были двойные ответы и «сам себе отменил запись».
+# Теперь: мгновенный 200 OK, работа в фоне и защита от повторов по update_id.
+
+_SEEN_UPDATES: dict = {}
+_SEEN_UPDATES_TTL = 900.0
+
+
+def _remember_update(update_id) -> bool:
+    """True — обновление новое. False — уже видели, это повтор от Telegram."""
+    now = time.monotonic()
+    for key, stamp in list(_SEEN_UPDATES.items()):
+        if now - stamp > _SEEN_UPDATES_TTL:
+            _SEEN_UPDATES.pop(key, None)
+    try:
+        key = int(update_id)
+    except (TypeError, ValueError):
+        return True
+    if key in _SEEN_UPDATES:
+        print(f"Duplicate update ignored: {key}", flush=True)
+        return False
+    _SEEN_UPDATES[key] = now
+    return True
+
+
+async def _process_telegram_update(data: dict) -> None:
+    try:
+        update = types.Update.model_validate(data, context={"bot": bot})
+        await dp.feed_update(bot, update)
+    except Exception as exc:
+        print(f"Telegram update error: {type(exc).__name__}: {exc}", flush=True)
+
+
+# Сообщения обрабатываются строго по очереди: фото, потом правка к нему —
+# а не наоборот, как могло случиться с параллельными фоновыми задачами.
+_UPDATE_QUEUE: asyncio.Queue | None = None
+_QUEUE_WORKER: asyncio.Task | None = None
+
+
+async def _update_worker(queue: asyncio.Queue) -> None:
+    while True:
+        data = await queue.get()
+        try:
+            await _process_telegram_update(data)
+        except Exception as exc:
+            print(f"Update worker error: {type(exc).__name__}: {exc}", flush=True)
+        finally:
+            queue.task_done()
+
+
+def _enqueue_update(data: dict) -> None:
+    global _UPDATE_QUEUE, _QUEUE_WORKER
+    if _UPDATE_QUEUE is None:
+        _UPDATE_QUEUE = asyncio.Queue()
+    if _QUEUE_WORKER is None or _QUEUE_WORKER.done():
+        _QUEUE_WORKER = asyncio.create_task(_update_worker(_UPDATE_QUEUE))
+    _UPDATE_QUEUE.put_nowait(data)
+
+
 @app.post("/telegram/webhook")
 async def telegram_webhook(request: Request):
     if bot is None:
-        raise HTTPException(status_code=503, detail="Bot is not configured")
+        return {"ok": True}
 
     secret = request.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
-
-    if not TELEGRAM_WEBHOOK_SECRET or not hmac.compare_digest(
-        secret, TELEGRAM_WEBHOOK_SECRET
-    ):
+    if not TELEGRAM_WEBHOOK_SECRET or not hmac.compare_digest(secret, TELEGRAM_WEBHOOK_SECRET):
         raise HTTPException(status_code=403, detail="Invalid webhook secret")
 
     try:
         data = await request.json()
-        update = types.Update.model_validate(data, context={"bot": bot})
-        await dp.feed_update(bot, update)
     except Exception as exc:
-        print(f"Telegram webhook error: {type(exc).__name__}: {exc}", flush=True)
-        raise HTTPException(status_code=400, detail="Webhook processing failed")
+        print(f"Telegram webhook json error: {type(exc).__name__}: {exc}", flush=True)
+        return {"ok": True}
+
+    if _remember_update(data.get("update_id")):
+        _enqueue_update(data)
 
     return {"ok": True}
