@@ -1105,8 +1105,13 @@ def format_screenshot_extraction(data: dict) -> str:
     if not isinstance(totals, dict):
         totals = {}
     if any(value is not None for value in totals.values()):
-        scope = data.get("totals_scope") or "не удалось определить"
-        lines.append(f"\nПоказатели ({scope}):")
+        scope_labels = {
+            "meal": "за приём пищи",
+            "daily": "за день",
+            "weekly": "за неделю",
+        }
+        scope = scope_labels.get(str(data.get("totals_scope") or "").lower(), "итог с экрана")
+        lines.append(f"\nПоказатели {scope}:")
         for key, label in (("calories_kcal", "Калории"), ("protein_g", "Белки"),
                            ("fat_g", "Жиры"), ("carbs_g", "Углеводы")):
             if totals.get(key) is not None:
@@ -1134,35 +1139,54 @@ def _kcal_from_macros(protein, fat, carbs):
 
 
 def _fix_item_macros(item: dict) -> bool:
-    """Если модель перепутала столбцы БЖУ — исправляем по калорийности."""
+    """Чинит БЖУ, только если ошибка однозначна.
+
+    Белки и углеводы дают по 4 ккал/г, поэтому перестановку между ними по калорийности
+    отличить нельзя. Если подходит несколько вариантов — не трогаем ничего:
+    лучше оставить как прочитала модель, чем испортить верные данные.
+    Пропущенные значения тоже не восстанавливаем — этим занимается промпт.
+    """
     if not isinstance(item, dict):
         return False
     try:
         kcal = float(item.get("calories_kcal"))
-        p = float(item.get("protein_g"))
-        f = float(item.get("fat_g"))
-        c = float(item.get("carbs_g"))
     except (TypeError, ValueError):
         return False
-    if kcal <= 0 or min(p, f, c) < 0:
+    if kcal <= 0:
         return False
 
-    current_error = abs(_kcal_from_macros(p, f, c) - kcal)
-    best_error, best_values = current_error, (p, f, c)
-    for perm in itertools.permutations((p, f, c)):
-        error = abs(_kcal_from_macros(*perm) - kcal)
-        if error < best_error:
-            best_error, best_values = error, perm
+    values = []
+    for key in ("protein_g", "fat_g", "carbs_g"):
+        raw = item.get(key)
+        if raw is None or raw == "":
+            return False
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            return False
+        if value < 0:
+            return False
+        values.append(value)
 
-    # меняем только если другой вариант почти идеально сходится с калориями
-    if best_values == (p, f, c):
+    current = tuple(values)
+    current_error = abs(_kcal_from_macros(*current) - kcal)
+    tolerance = max(4.0, kcal * 0.05)
+
+    fitting = sorted(
+        {perm for perm in itertools.permutations(current)
+         if abs(_kcal_from_macros(*perm) - kcal) <= tolerance},
+        key=lambda perm: abs(_kcal_from_macros(*perm) - kcal),
+    )
+
+    # верный вариант должен быть единственным — иначе гадать не беремся
+    if len(fitting) != 1:
         return False
-    if best_error > max(6.0, kcal * 0.03):
+    if fitting[0] == current:
         return False
-    if current_error < best_error * 2.5:
+    if current_error < tolerance * 3:
         return False
 
-    item["protein_g"], item["fat_g"], item["carbs_g"] = best_values
+    item["protein_g"], item["fat_g"], item["carbs_g"] = fitting[0]
     return True
 
 
@@ -1177,6 +1201,29 @@ def fix_extraction_macros(data: dict) -> list:
     totals = data.get("daily_totals")
     if isinstance(totals, dict) and _fix_item_macros(totals):
         fixed.append("итог")
+
+    # если цифры всё равно не сходятся — честно предупреждаем, а не подгоняем
+    suspicious = []
+    for meal in data.get("meals") or []:
+        try:
+            kcal = float(meal.get("calories_kcal"))
+            p = float(meal.get("protein_g"))
+            f = float(meal.get("fat_g"))
+            c = float(meal.get("carbs_g"))
+        except (TypeError, ValueError, AttributeError):
+            continue
+        if kcal > 0 and abs(_kcal_from_macros(p, f, c) - kcal) > max(10.0, kcal * 0.15):
+            suspicious.append(str(meal.get("name") or "блюдо"))
+
+    if suspicious:
+        notes = data.get("notes")
+        if not isinstance(notes, list):
+            notes = [] if not notes else [str(notes)]
+        notes.append(
+            "Сумма БЖУ не сходится с калориями у: " + ", ".join(suspicious)
+            + " — проверь эти строки на экране."
+        )
+        data["notes"] = notes
     if fixed:
         notes = data.get("notes")
         if not isinstance(notes, list):
@@ -1187,28 +1234,55 @@ def fix_extraction_macros(data: dict) -> list:
 
 
 
-def extract_nutrition_screenshot(image_bytes: bytes, image_content_type: str, caption: str = "") -> dict:
+def extract_nutrition_screenshot(
+    image_bytes: bytes,
+    image_content_type: str,
+    caption: str = "",
+    today: str = "",
+) -> dict:
     encoded = base64.b64encode(image_bytes).decode("utf-8")
     prompt = """
-Ты извлекаешь данные со скриншота приложения учёта питания (FatSecret, MyFitnessPal, Lifesum или похожего).
+Ты извлекаешь данные со скриншота приложения учёта питания (FatSecret, MyFitnessPal, Lifesum и похожих).
 
 САМОЕ ВАЖНОЕ — НЕ ПУТАТЬ БЕЛКИ, ЖИРЫ И УГЛЕВОДЫ.
-В этих приложениях под названием продукта числа идут в таком порядке:
-  1) калории, ккал
-  2) ЖИРЫ, г
-  3) УГЛЕВОДЫ, г
-  4) БЕЛКИ, г
-Если рядом с числом есть подпись (Ж / У / Б, Fat / Carbs / Protein, «жиров», «углеводов», «белка») — верь подписи, она главнее порядка.
+Над числами в таких приложениях есть заголовки столбцов. В русском FatSecret это
+«Жиры», «Углев» (углеводы), «Белк» (белки), «Цель», «Калории».
+Числа на карточках идут строго под этими заголовками, в том же порядке:
+  1) ЖИРЫ
+  2) УГЛЕВОДЫ
+  3) БЕЛКИ
+Калории стоят отдельно — крупным числом справа или в конце строки.
+Сначала найди заголовки столбцов, и только потом читай числа. Если заголовки не видны,
+используй порядок «жиры, углеводы, белки». Если видна подпись рядом с числом
+(«жиров», «углеводов», «белка», Fat / Carbs / Protein) — верь подписи, она главнее порядка.
 
-ОБЯЗАТЕЛЬНАЯ САМОПРОВЕРКА для каждого блюда и для итогов:
+В КАЖДОЙ строке чисел ровно три: жиры, углеводы, белки.
+НОЛЬ — ЭТО ТОЖЕ ЗНАЧЕНИЕ, ЕГО НЕЛЬЗЯ ПРОПУСКАТЬ.
+  Строка «0   6,25   30» означает: жиры 0, углеводы 6,25, белки 30.
+  Если ноль в начале не заметить, все значения съедут на столбец влево и станут неверными.
+
+ОБЯЗАТЕЛЬНАЯ САМОПРОВЕРКА для каждой карточки и для итогов:
   4 x белки + 9 x жиры + 4 x углеводы должно быть примерно равно калориям (допуск 10%).
-  Если сумма сильно меньше или сильно больше калорий — ты перепутал столбцы. Переставь значения и посчитай снова.
-  Возвращай тот вариант, где сходится.
-
+  Не сходится — переставь значения и посчитай снова. Возвращай тот вариант, где сходится.
 Пример:
-  «Lay's Чипсы, 33 г ... 176 ккал ... 10.5 ... 17.4 ... 2.0»
-  Проверка: 4 x 2.0 + 9 x 10.5 + 4 x 17.4 = 173, это ~176. Сходится.
-  Значит белки 2.0, жиры 10.5, углеводы 17.4 — именно в таком порядке, а не наоборот.
+  «Lay's Чипсы, 33 г ... 176 ккал ... 10,56 ... 17,49 ... 1,98»
+  Проверка: 4x1,98 + 9x10,56 + 4x17,49 = 173, это ~176. Сходится.
+  Значит белки 1,98, жиры 10,56, углеводы 17,49.
+
+КАК УСТРОЕН ЭКРАН ДНЕВНИКА:
+- Верхняя строка с заголовками «Жиры / Углев / Белк / Цель / Калории» — это ИТОГ ЗА ДЕНЬ.
+  Только эта строка даёт daily_totals.
+- Ниже идут карточки приёмов пищи: «Завтрак», «Обед», «Ужин», «Перекус/Другое».
+  Крупное число рядом с названием приёма — итог ЭТОГО приёма, а не дня. Его в daily_totals не пиши.
+- Каждый продукт внутри карточки — отдельная запись в meals, meal_type бери из названия карточки.
+- Не пропускай карточки: если на экране есть «Перекус/Другое», его продукты тоже идут в meals.
+- «Цель, %» — это процент от нормы, а не граммы. Не переноси его в числовые поля.
+
+ДАТА:
+- Сегодня {today}. На экране дата может быть без года: «понедельник, нояб. 23».
+- Подбери год так, чтобы день недели совпал с этой датой и она не оказалась в будущем.
+- Если день недели не виден и год определить нельзя — date=null, а дату с экрана напиши в notes как есть.
+- Если видно только число и месяц без дня недели, тоже не придумывай год.
 
 Верни ТОЛЬКО JSON-объект без Markdown и пояснений:
 {
@@ -1228,17 +1302,18 @@ def extract_nutrition_screenshot(image_bytes: bytes, image_content_type: str, ca
 Правила:
 - Переписывай только то, что действительно видно. Не угадывай продукты, порции и числа.
 - Если цифра неразборчива, ставь null и объясни это в uncertain.
-- Не складывай значения самостоятельно. daily_totals заполняй только если на экране явно показан итог.
+- Не складывай значения самостоятельно: daily_totals заполняй только по верхней строке экрана.
 - Различай список еды, итог одного приёма пищи, дневной и недельный итог.
-- Если дата не видна, date=null.
-- Не превращай недельные/дневные суммы в отдельные блюда.
+- Не превращай недельные и дневные суммы в отдельные блюда.
 - Если видны блюда без чисел, сохраняй названия и порции, а числовые поля оставляй null.
-- Если пришлось переставить БЖУ местами, напиши об этом в notes одной короткой фразой.
-- Если дневной итог на экране не совпадает с суммой видимых блюд, значит часть блюд просто не попала в кадр.
-  Не подгоняй числа: покажи и блюда, и итог как есть, а в notes одной фразой предупреди об этом.
 - Порцию пиши ровно как на экране: «33 г», «1 порция (250 г)» и так далее.
-- Если видно только число и месяц без года, не придумывай год: date=null, а саму дату с экрана напиши в notes.
+- Если пришлось переставить БЖУ местами или восстановить пропущенный ноль, напиши об этом
+  в notes одной короткой фразой.
+- Если дневной итог на экране не совпадает с суммой видимых блюд, это значит, что часть блюд
+  не попала в кадр. Не подгоняй числа: покажи и блюда, и итог как есть, а в notes предупреди.
 """
+
+    prompt = prompt.replace("{today}", today or "неизвестно")
     if caption:
         prompt += "\nПодпись пользователя к изображению: " + caption[:1000]
     client = OpenAI(api_key=OPENAI_API_KEY)
@@ -1895,20 +1970,41 @@ def _norm_words(text: str) -> str:
     return re.sub(r"\s+", " ", (text or "")).strip().lower()
 
 
+_SCORE_RE = re.compile(r"Оценка\s*:?\s*(?:10|[1-9])\s*/\s*10", re.IGNORECASE)
+
+# Недавние ответы: если тот же текст уже отправляли — второй раз не шлём.
+_LAST_ANALYSIS: dict = {}
+_LAST_ANALYSIS_TTL = 90.0
+
+
 def dedupe_analysis(text: str) -> str:
-    """Убирает повтор одного и того же разбора внутри одного ответа."""
+    """Оставляет только первый разбор, если модель повторила его в ответе."""
     if not text:
         return text
     cleaned = text.strip()
-    parts = re.split(r"(?=Оценка\s*:)", cleaned)
-    if len(parts) >= 3:
-        head = parts[0].strip()
-        first = parts[1].strip()
-        rest = [p.strip() for p in parts[2:]]
-        key = _norm_words(first)[:120]
-        if key and all(_norm_words(p)[:120] == key for p in rest):
-            return (head + "\n\n" + first).strip()
+    scores = list(_SCORE_RE.finditer(cleaned))
+    if len(scores) > 1:
+        # всё, что начинается со второго «Оценка: X/10», — это повтор
+        cleaned = cleaned[:scores[1].start()].strip()
     return cleaned
+
+
+def analysis_already_sent(telegram_id, text: str) -> bool:
+    """True, если ровно такой текст только что уходил этому человеку."""
+    if not text:
+        return False
+    now = time.monotonic()
+    for key, (_, stamp) in list(_LAST_ANALYSIS.items()):
+        if now - stamp > _LAST_ANALYSIS_TTL:
+            _LAST_ANALYSIS.pop(key, None)
+
+    digest = hashlib.sha256(_norm_words(text).encode("utf-8")).hexdigest()
+    previous = _LAST_ANALYSIS.get(telegram_id)
+    _LAST_ANALYSIS[telegram_id] = (digest, now)
+    if previous is None:
+        return False
+    prev_digest, prev_time = previous
+    return prev_digest == digest and now - prev_time < _LAST_ANALYSIS_TTL
 
 
 @router.message(lambda message: bool(message.photo) or bool(message.document))
@@ -2029,7 +2125,12 @@ async def process_bot_image(message: types.Message, state: FSMContext):
             if db_user is None:
                 await message.answer("Сначала зарегистрируйся с помощью команды /start.")
                 return
-            extraction = extract_nutrition_screenshot(image_bytes, image_content_type, caption)
+            extraction = extract_nutrition_screenshot(
+                image_bytes,
+                image_content_type,
+                caption,
+                today=datetime.now(ZoneInfo("Europe/Moscow")).strftime("%Y-%m-%d"),
+            )
             with db_connect() as conn:
                 pending_row = conn.execute(
                     """insert into public.nutrition_import_pending
@@ -2163,7 +2264,8 @@ async def process_bot_image(message: types.Message, state: FSMContext):
         except Exception as upload_exc:
             print(f"Food photo upload warn: {type(upload_exc).__name__}: {upload_exc}", flush=True)
 
-        await message.answer(analysis, reply_markup=meal_confirmation_keyboard(pending_id))
+        if not analysis_already_sent(telegram_user.id, analysis):
+            await message.answer(analysis, reply_markup=meal_confirmation_keyboard(pending_id))
 
 
     except Exception as exc:
