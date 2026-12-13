@@ -1141,13 +1141,6 @@ def recalc_totals_for_scope(data: dict) -> bool:
     if not fresh:
         return False
 
-    # Запоминаем, что было на экране: иначе в квитанции «на экране указано»
-    # покажет уже пересчитанную цифру и сравнение потеряет смысл.
-    if not isinstance(data.get("screen_totals"), dict):
-        previous = data.get("daily_totals")
-        if isinstance(previous, dict) and previous:
-            data["screen_totals"] = dict(previous)
-
     data["daily_totals"] = fresh
     data["totals_scope_meal"] = wanted
     return True
@@ -1169,18 +1162,6 @@ def drop_stale_notes(data: dict) -> None:
         data["notes"] = kept
     else:
         data.pop("notes", None)
-
-
-def fmt_num(value) -> str:
-    """480.0 -> «480», 18.37 -> «18.37». Модель и код отдают float,
-    а человеку в чате нужен нормальный вид."""
-    try:
-        number = float(value)
-    except (TypeError, ValueError):
-        return str(value)
-    if abs(number - round(number)) < 0.005:
-        return str(int(round(number)))
-    return f"{number:.2f}".rstrip("0").rstrip(".")
 
 
 def _totals_scope_label(data: dict, meals: list) -> str:
@@ -1235,25 +1216,17 @@ def format_screenshot_extraction(data: dict) -> str:
         for index, meal in enumerate(meals, 1):
             if not isinstance(meal, dict):
                 continue
-            kind = str(meal.get("meal_type") or "").strip()
-            name = str(meal.get("name") or "").strip()
-            # Модель иногда пишет в name сам приём пищи — «ужин — ужин» читать нельзя.
-            # Флаг снимаем ДО подстановки, иначе приём продублируется в деталях.
-            name_is_kind = bool(kind) and name.lower() == kind.lower()
-            if not name:
-                name = "Название не удалось прочитать"
-            elif name_is_kind:
-                name = f"Без названия ({kind})"
+            name = meal.get("name") or "Название не удалось прочитать"
             details = []
-            if kind and not name_is_kind:
-                details.append(kind)
+            if meal.get("meal_type"):
+                details.append(str(meal["meal_type"]))
             if meal.get("portion"):
                 details.append(f"порция: {meal['portion']}")
             for key, label in (("calories_kcal", "ккал"), ("protein_g", "белка"),
                                ("fat_g", "жиров"), ("carbs_g", "углеводов")):
                 value = meal.get(key)
                 if value is not None:
-                    details.append(f"{label}: {fmt_num(value)}")
+                    details.append(f"{label}: {value}")
             line = f"{index}. {name}"
             if details:
                 line += " — " + ", ".join(details)
@@ -1271,7 +1244,7 @@ def format_screenshot_extraction(data: dict) -> str:
                            ("fat_g", "Жиры"), ("carbs_g", "Углеводы")):
             if totals.get(key) is not None:
                 suffix = " ккал" if key == "calories_kcal" else " г"
-                lines.append(f"• {label}: {fmt_num(totals[key])}{suffix}")
+                lines.append(f"• {label}: {totals[key]}{suffix}")
 
     uncertain = data.get("uncertain") or []
     if isinstance(uncertain, str):
@@ -1868,10 +1841,7 @@ def save_confirmed_screenshot(telegram_id: int, user_id: int, extraction: dict) 
         for m in meals
         if isinstance(m, dict) and m.get("calories_kcal") not in (None, "")
     ) if meals else 0
-    screen_totals = extraction.get("screen_totals")
-    if not isinstance(screen_totals, dict) or not screen_totals:
-        screen_totals = totals
-    screen_kcal = screen_totals.get("calories_kcal")
+    screen_kcal = totals.get("calories_kcal")
     total_kcal = recorded_kcal or screen_kcal
 
     lines = ["Записал в дневник \u2705"]
@@ -1890,16 +1860,12 @@ def save_confirmed_screenshot(telegram_id: int, user_id: int, extraction: dict) 
         # Если на экране было больше — говорим об этом прямо, а не подменяем цифру
         try:
             if screen_kcal is not None and abs(float(screen_kcal) - float(total_kcal)) >= 20:
-                lines.append(f"На экране указано {fmt_num(screen_kcal)} ккал — разница за счёт того, что попало в кадр.")
+                lines.append(f"На экране указано {round(float(screen_kcal))} ккал — разница за счёт того, что попало в кадр.")
         except (TypeError, ValueError):
             pass
-    # Б/Ж/У считаем по тем же блюдам, что и калории, иначе квитанция противоречит себе:
-    # «Итого 806 ккал», а макросы — от обеда на 480.
-    written = _sum_meals(meals) if meals else {}
-    macros = written if written else totals
-    if all(macros.get(k) is not None for k in ("protein_g", "fat_g", "carbs_g")):
+    if totals.get("protein_g") is not None and totals.get("fat_g") is not None and totals.get("carbs_g") is not None:
         lines.append(
-            f"Б/Ж/У: {fmt_num(macros['protein_g'])} / {fmt_num(macros['fat_g'])} / {fmt_num(macros['carbs_g'])} г."
+            f"Б/Ж/У: {totals['protein_g']} / {totals['fat_g']} / {totals['carbs_g']} г."
         )
 
     with db_connect() as conn:
