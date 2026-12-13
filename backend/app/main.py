@@ -1396,6 +1396,96 @@ def _close_pending(conn, pending_id, status):
     )
 
 
+# ==================== ЗАПИСЬ В food_entry ====================
+# Колонки этой таблицы в разных версиях схемы отличались, поэтому пишем не «наугад»,
+# а только в те колонки, которые реально существуют. Иначе любая лишняя колонка
+# роняет сохранение, и человек видит «Не получилось записать».
+
+_FOOD_ENTRY_COLUMNS = None
+
+
+def food_entry_columns(conn) -> set:
+    """Список колонок public.food_entry, один раз за жизнь процесса."""
+    global _FOOD_ENTRY_COLUMNS
+    if _FOOD_ENTRY_COLUMNS is None:
+        rows = conn.execute(
+            """select column_name
+               from information_schema.columns
+               where table_schema = 'public' and table_name = 'food_entry'"""
+        ).fetchall()
+        _FOOD_ENTRY_COLUMNS = {
+            str(row["column_name"] if isinstance(row, dict) else row[0]) for row in rows
+        }
+        print(f"food_entry columns: {sorted(_FOOD_ENTRY_COLUMNS)}", flush=True)
+    return _FOOD_ENTRY_COLUMNS
+
+
+def _column_from_error(message: str, names) -> str | None:
+    """Достаёт из текста ошибки имя колонки, из-за которой запись не прошла."""
+    lowered = message.lower()
+    markers = ("does not exist", "не существует", "invalid input value for enum",
+               "недопустимое значение", "invalid_text_representation")
+    if not any(marker in lowered for marker in markers):
+        return None
+    for name in names:
+        if name.lower() in lowered:
+            return name
+    return None
+
+
+def insert_food_entry(conn, values: dict) -> list:
+    """Вставляет запись в food_entry, пропуская колонки, которых нет в схеме.
+
+    Возвращает список пропущенных колонок. Если упало по чему-то другому —
+    исключение поднимается дальше, чтобы не потерять реальную причину.
+    """
+    columns = food_entry_columns(conn)
+    payload = {key: value for key, value in values.items() if key in columns}
+    skipped = [key for key in values if key not in columns]
+
+    # пустой consumed_at не передаём: пусть сработает default колонки,
+    # иначе NOT NULL без default уронит запись
+    if payload.get("consumed_at") is None:
+        payload.pop("consumed_at", None)
+        if "consumed_at" not in skipped:
+            skipped.append("consumed_at")
+
+    if not payload:
+        raise RuntimeError("food_entry: в таблице нет ни одной подходящей колонки")
+
+    for _ in range(4):
+        names = list(payload)
+        placeholders = ", ".join(["%s"] * len(names))
+        sql = (
+            f"insert into public.food_entry ({', '.join(names)}) "
+            f"values ({placeholders})"
+        )
+        try:
+            conn.execute(sql, tuple(payload[name] for name in names))
+            if skipped:
+                print(f"food_entry: пропущены колонки {skipped}", flush=True)
+            return skipped
+        except Exception as exc:
+            culprit = _column_from_error(str(exc), names)
+            if culprit is None:
+                raise
+            # без откота транзакция уже сломана и следующий запрос не пройдёт
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            payload.pop(culprit, None)
+            skipped.append(culprit)
+            print(f"food_entry: колонка {culprit} не подошла — {exc}", flush=True)
+            if not payload:
+                raise
+
+    raise RuntimeError("food_entry: не удалось подобрать набор колонок")
+
+
+# ==================== КОНЕЦ ЗАПИСИ В food_entry ====================
+
+
 def save_confirmed_meal(telegram_id: int, user_id: int, extraction: dict) -> str:
     """Записывает в дневник то, что человек подтвердил. Возвращает текст анализа."""
     analysis = extraction.get("analysis") or ""
@@ -1471,6 +1561,13 @@ async def handle_pending_meal_text(message: types.Message, user_text: str, pendi
     extraction = dict(pending["extraction"])
     extraction["_pending_id"] = pending["id"]
 
+    if lowered.strip(" .!") in ("поправить", "исправить", "изменить", "правка"):
+        await message.answer(
+            "Что поправить? Напиши текстом — например: «ещё был кофе с молоком» "
+            "или «это не курица, а индейка»."
+        )
+        return True
+
     if lowered in ("верно", "да", "всё верно", "все верно", "ага", "подтверждаю", "ок", "ok"):
         analysis = save_confirmed_meal(telegram_user.id, pending["user_id"], extraction)
         await message.answer("Записал ✅\n\n" + analysis)
@@ -1512,6 +1609,10 @@ def save_confirmed_screenshot(telegram_id: int, user_id: int, extraction: dict) 
     except ValueError:
         screenshot_date = None
 
+    consumed_at = None
+    if screenshot_date is not None:
+        consumed_at = datetime.combine(screenshot_date, datetime.min.time())
+
     totals = extraction.get("daily_totals") or {}
     total_kcal = totals.get("calories_kcal")
     if total_kcal is None and meals:
@@ -1544,23 +1645,29 @@ def save_confirmed_screenshot(telegram_id: int, user_id: int, extraction: dict) 
                     "totals_scope": extraction.get("totals_scope"),
                     "uncertain": extraction.get("uncertain", []),
                 }
-                conn.execute(
-                    """insert into public.food_entry
-                       (user_id, meal_type, detected_foods, original_analysis, ai_comment, consumed_at)
-                       values (%s,%s,%s,%s,%s,%s)""",
-                    (user_id, meal.get("meal_type") or "Импорт со скриншота",
-                     Jsonb(stored), Jsonb({"confirmed_screenshot": extraction}),
-                     "Подтверждено кнопкой в Telegram", screenshot_date),
+                insert_food_entry(
+                    conn,
+                    {
+                        "user_id": user_id,
+                        "meal_type": meal.get("meal_type") or "Импорт со скриншота",
+                        "detected_foods": Jsonb(stored),
+                        "original_analysis": Jsonb({"confirmed_screenshot": extraction}),
+                        "ai_comment": "Подтверждено кнопкой в Telegram",
+                        "consumed_at": consumed_at,
+                    },
                 )
         else:
             stored = {"source": "nutrition_screenshot", "extraction": extraction}
-            conn.execute(
-                """insert into public.food_entry
-                   (user_id, meal_type, detected_foods, original_analysis, ai_comment, consumed_at)
-                   values (%s,%s,%s,%s,%s,%s)""",
-                (user_id, "Итог со скриншота", Jsonb(stored),
-                 Jsonb({"confirmed_screenshot": extraction}),
-                 "Подтверждено кнопкой в Telegram", screenshot_date),
+            insert_food_entry(
+                conn,
+                {
+                    "user_id": user_id,
+                    "meal_type": "Итог со скриншота",
+                    "detected_foods": Jsonb(stored),
+                    "original_analysis": Jsonb({"confirmed_screenshot": extraction}),
+                    "ai_comment": "Подтверждено кнопкой в Telegram",
+                    "consumed_at": consumed_at,
+                },
             )
         conn.execute(
             "update public.nutrition_import_pending set status='confirmed', updated_at=now() where id=%s",
@@ -1612,7 +1719,14 @@ async def on_meal_confirmation_button(callback: types.CallbackQuery):
                 analysis = save_confirmed_screenshot(callback.from_user.id, pending["user_id"], extraction)
         except Exception as exc:
             print(f"Meal confirm error: {type(exc).__name__}: {exc}", flush=True)
+            import traceback
+            traceback.print_exc()
             await callback.answer("Не получилось записать", show_alert=True)
+            detail = f"{type(exc).__name__}: {exc}"[:600]
+            await callback.message.answer(
+                "Не смог записать в дневник. Вот техническая причина — пришли её мне, "
+                "по ней видно, что чинить:\n\n" + detail
+            )
             return
         await callback.answer("Записал ✅")
         try:
@@ -1664,6 +1778,33 @@ async def handle_pending_nutrition_reply(message: types.Message, user_text: str)
     # Фото еды ждёт подтверждения — идём по отдельной ветке.
     if isinstance(pending["extraction"], dict) and pending["extraction"].get("kind") == "meal_photo":
         return await handle_pending_meal_text(message, user_text, pending)
+
+    # Слова-кнопки, набранные руками, не отдаём модели: она на них теряется
+    # и отвечает «кажется, произошла ошибка».
+    typed = user_text.strip().lower().strip(" .!")
+    if typed in ("поправить", "исправить", "изменить", "правка"):
+        await message.answer(
+            "Что поправить? Напиши текстом — например: «ещё был кофе с молоком» "
+            "или «это не курица, а индейка»."
+        )
+        return True
+    if typed in ("верно", "всё верно", "все верно", "да", "ага", "подтверждаю", "ок", "ok"):
+        extraction = dict(pending["extraction"])
+        extraction["_pending_id"] = pending["id"]
+        sender = message.from_user.id if message.from_user else pending["user_id"]
+        try:
+            analysis = save_confirmed_screenshot(sender, pending["user_id"], extraction)
+        except Exception as exc:
+            print(f"Screenshot text confirm error: {type(exc).__name__}: {exc}", flush=True)
+            await message.answer("Не смог записать в дневник. Причина: " + f"{type(exc).__name__}: {exc}"[:600])
+            return True
+        await message.answer("Записал ✅\n\n" + analysis)
+        return True
+    if typed in ("отмена", "отменить", "удали", "не надо", "стоп"):
+        with db_connect() as conn:
+            _close_pending(conn, pending["id"], "cancelled")
+        await message.answer("Ок, этот скриншот не сохраняю.")
+        return True
 
     try:
         response = OpenAI(api_key=OPENAI_API_KEY).responses.create(
@@ -1746,6 +1887,10 @@ CONFIRM разрешён ТОЛЬКО если пользователь явно
         except ValueError:
             screenshot_date = None
 
+        consumed_at = None
+        if screenshot_date is not None:
+            consumed_at = datetime.combine(screenshot_date, datetime.min.time())
+
         with db_connect() as conn:
             if meals:
                 for index, meal in enumerate(meals):
@@ -1759,21 +1904,29 @@ CONFIRM разрешён ТОЛЬКО если пользователь явно
                         "totals_scope": extraction.get("totals_scope"),
                         "uncertain": extraction.get("uncertain", []),
                     }
-                    conn.execute(
-                        """insert into public.food_entry
-                           (user_id, meal_type, detected_foods, original_analysis, ai_comment, consumed_at)
-                           values (%s,%s,%s,%s,%s,%s)""",
-                        (pending["user_id"], meal.get("meal_type") or "Импорт со скриншота",
-                         Jsonb(stored), Jsonb({"confirmed_screenshot": extraction}), analysis, screenshot_date),
+                    insert_food_entry(
+                        conn,
+                        {
+                            "user_id": pending["user_id"],
+                            "meal_type": meal.get("meal_type") or "Импорт со скриншота",
+                            "detected_foods": Jsonb(stored),
+                            "original_analysis": Jsonb({"confirmed_screenshot": extraction}),
+                            "ai_comment": analysis,
+                            "consumed_at": consumed_at,
+                        },
                     )
             else:
                 stored = {"source": "nutrition_screenshot", "extraction": extraction}
-                conn.execute(
-                    """insert into public.food_entry
-                       (user_id, meal_type, detected_foods, original_analysis, ai_comment, consumed_at)
-                       values (%s,%s,%s,%s,%s,%s)""",
-                    (pending["user_id"], "Итог со скриншота", Jsonb(stored),
-                     Jsonb({"confirmed_screenshot": extraction}), analysis, screenshot_date),
+                insert_food_entry(
+                    conn,
+                    {
+                        "user_id": pending["user_id"],
+                        "meal_type": "Итог со скриншота",
+                        "detected_foods": Jsonb(stored),
+                        "original_analysis": Jsonb({"confirmed_screenshot": extraction}),
+                        "ai_comment": analysis,
+                        "consumed_at": consumed_at,
+                    },
                 )
             conn.execute("update public.nutrition_import_pending set status='confirmed', updated_at=now() where id=%s", (pending["id"],))
             save_telegram_chat_message(conn, telegram_user.id, "user", "Подтвердил данные со скриншота: " + json.dumps(extraction, ensure_ascii=False)[:8000])
