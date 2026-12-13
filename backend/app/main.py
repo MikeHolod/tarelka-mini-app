@@ -1065,6 +1065,105 @@ def parse_ai_json(text: str) -> dict:
 _MEAL_WORDS = ("завтрак", "обед", "ужин", "перекус")
 
 
+_MEAL_TYPE_ALIASES = {
+    "завтрак": "завтрак", "breakfast": "завтрак", "утро": "завтрак",
+    "обед": "обед", "lunch": "обед", "полдень": "обед",
+    "ужин": "ужин", "dinner": "ужин", "вечер": "ужин",
+    "перекус": "перекус", "snack": "перекус", "snacks": "перекус",
+}
+
+
+def _same_meal(left, right) -> bool:
+    a = _MEAL_TYPE_ALIASES.get(str(left or "").strip().lower())
+    b = _MEAL_TYPE_ALIASES.get(str(right or "").strip().lower())
+    return bool(a) and a == b
+
+
+def _sum_meals(meals: list) -> dict:
+    """Складывает БЖУ только тех блюд, где все четыре числа прочитаны."""
+    total = {"calories_kcal": 0.0, "protein_g": 0.0, "fat_g": 0.0, "carbs_g": 0.0}
+    counted = 0
+    for meal in meals:
+        if not isinstance(meal, dict):
+            continue
+        values = {}
+        ok = True
+        for key in ("calories_kcal", "protein_g", "fat_g", "carbs_g"):
+            raw = meal.get(key)
+            if raw is None or raw == "":
+                ok = False
+                break
+            try:
+                values[key] = float(raw)
+            except (TypeError, ValueError):
+                ok = False
+                break
+        if not ok:
+            continue
+        for key, value in values.items():
+            total[key] += value
+        counted += 1
+    if not counted:
+        return {}
+    return {key: round(value, 2) for key, value in total.items()}
+
+
+def recalc_totals_for_scope(data: dict) -> bool:
+    """Пересчитывает итог по блюдам нужного приёма пищи.
+
+    Модель не должна заниматься арифметикой: на просьбу «не за день, а за обед»
+    она один раз уже оставила дневные 1515 ккал. Здесь считаем сами.
+    Возвращает True, если итог заменён.
+    """
+    if not isinstance(data, dict):
+        return False
+    if str(data.get("totals_scope") or "").strip().lower() != "meal":
+        return False
+
+    meals = [item for item in (data.get("meals") or []) if isinstance(item, dict)]
+    if not meals:
+        return False
+
+    wanted = str(data.get("totals_scope_meal") or "").strip()
+    if not wanted:
+        kinds = {str(m.get("meal_type") or "").strip() for m in meals}
+        kinds.discard("")
+        if len(kinds) == 1:
+            wanted = next(iter(kinds))
+    if not wanted:
+        return False
+
+    subset = [m for m in meals if _same_meal(m.get("meal_type"), wanted)]
+    if not subset:
+        return False
+
+    fresh = _sum_meals(subset)
+    if not fresh:
+        return False
+
+    data["daily_totals"] = fresh
+    data["totals_scope_meal"] = wanted
+    return True
+
+
+def drop_stale_notes(data: dict) -> None:
+    """Убирает примечания, которые перестали быть правдой после пересчёта."""
+    notes = data.get("notes")
+    if isinstance(notes, str):
+        notes = [notes]
+    if not isinstance(notes, list):
+        return
+    stale = ("не совпадают с дневными", "не сходится с дневным", "итоги блюд не совпадают")
+    kept = [
+        note for note in notes
+        if not any(marker in str(note).lower() for marker in stale)
+    ]
+    if kept:
+        data["notes"] = kept
+    else:
+        data.pop("notes", None)
+
+
 def _totals_scope_label(data: dict, meals: list) -> str:
     """Подпись под блоком показателей: «за обед», «за день», «на экране».
 
@@ -1731,9 +1830,19 @@ def save_confirmed_screenshot(telegram_id: int, user_id: int, extraction: dict) 
         consumed_at = datetime.combine(screenshot_date, datetime.min.time())
 
     totals = extraction.get("daily_totals") or {}
-    total_kcal = totals.get("calories_kcal")
-    if total_kcal is None and meals:
-        total_kcal = sum(float(m.get("calories_kcal") or 0) for m in meals)
+    if not isinstance(totals, dict):
+        totals = {}
+
+    # В дневник уходят именно эти блюда, поэтому итог считаем по ним.
+    # Раньше брался дневной итог с экрана: на скриншоте дня он врал,
+    # потому что часть дня просто не попала в кадр.
+    recorded_kcal = sum(
+        float(m.get("calories_kcal"))
+        for m in meals
+        if isinstance(m, dict) and m.get("calories_kcal") not in (None, "")
+    ) if meals else 0
+    screen_kcal = totals.get("calories_kcal")
+    total_kcal = recorded_kcal or screen_kcal
 
     lines = ["Записал в дневник \u2705"]
     for meal in meals:
@@ -1748,6 +1857,12 @@ def save_confirmed_screenshot(telegram_id: int, user_id: int, extraction: dict) 
             lines.append(f"• {name} — {round(float(kcal))} ккал")
     if total_kcal:
         lines.append(f"\nИтого примерно {round(float(total_kcal))} ккал.")
+        # Если на экране было больше — говорим об этом прямо, а не подменяем цифру
+        try:
+            if screen_kcal is not None and abs(float(screen_kcal) - float(total_kcal)) >= 20:
+                lines.append(f"На экране указано {round(float(screen_kcal))} ккал — разница за счёт того, что попало в кадр.")
+        except (TypeError, ValueError):
+            pass
     if totals.get("protein_g") is not None and totals.get("fat_g") is not None and totals.get("carbs_g") is not None:
         lines.append(
             f"Б/Ж/У: {totals['protein_g']} / {totals['fat_g']} / {totals['carbs_g']} г."
@@ -1944,6 +2059,10 @@ daily_totals,uncertain,notes.
   завтрак, обед, ужин или перекус;
 - ПЕРЕСЧИТАЙ daily_totals сам, сложив блюда только этого приёма пищи
   (калории, белки, жиры и углеводы). Не оставляй там дневной итог с экрана.
+
+ВАЖНО: правка про период меняет ТОЛЬКО подпись и сумму. Список meals остаётся
+полным — не удаляй из него блюда других приёмов пищи. Если человек хочет убрать
+конкретное блюдо, он так и скажет («убери ужин»), только тогда удаляй.
 - Если у блюд нет meal_type и приём определить нельзя — оставь totals_scope="unknown"
   и задай один короткий вопрос в reply.
 Если правка не про период — не трогай totals_scope и daily_totals.
@@ -1965,6 +2084,11 @@ CONFIRM разрешён ТОЛЬКО если пользователь явно
         extraction = pending["extraction"] if action == "CONFIRM" else (decision.get("extraction") or pending["extraction"])
         if not isinstance(extraction, dict):
             extraction = pending["extraction"]
+
+        if action != "CONFIRM":
+            # Период могли переключить — итог считаем сами, а не доверяем модели.
+            if recalc_totals_for_scope(extraction):
+                drop_stale_notes(extraction)
         reply = str(decision.get("reply") or "Уточни, пожалуйста, правильно ли я распознал данные.")
 
         if action == "CANCEL":
