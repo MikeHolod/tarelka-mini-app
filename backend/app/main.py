@@ -1402,6 +1402,16 @@ def _close_pending(conn, pending_id, status):
 # роняет сохранение, и человек видит «Не получилось записать».
 
 _FOOD_ENTRY_COLUMNS = None
+_MEAL_TYPE_ALLOWED = None
+
+# Значения, которые база обычно разрешает в meal_type. Нужны, чтобы перевести
+# «обед» из карточки FatSecret в то слово, которое ждёт ограничение.
+_MEAL_GROUPS = (
+    {"breakfast", "завтрак", "завтрак ", "утро", "morning", "утренний"},
+    {"lunch", "обед", "полдень", "lunchtime", "обеденный"},
+    {"dinner", "ужин", "вечер", "evening", "вечерний"},
+    {"snack", "перекус", "полдник", "snacks"},
+)
 
 
 def food_entry_columns(conn) -> set:
@@ -1420,12 +1430,82 @@ def food_entry_columns(conn) -> set:
     return _FOOD_ENTRY_COLUMNS
 
 
+def meal_type_allowed(conn) -> list:
+    """Достаёт из базы список значений, которые пропускает food_entry_meal_type_check."""
+    global _MEAL_TYPE_ALLOWED
+    if _MEAL_TYPE_ALLOWED is None:
+        allowed: list = []
+        try:
+            row = conn.execute(
+                """select pg_get_constraintdef(oid) as definition
+                   from pg_constraint
+                   where conrelid = 'public.food_entry'::regclass
+                     and contype = 'c'
+                     and conname = 'food_entry_meal_type_check'"""
+            ).fetchone()
+            if row:
+                definition = row["definition"] if isinstance(row, dict) else row[0]
+                # в определении перечислены литералы: ARRAY['breakfast'::text, ...]
+                allowed = re.findall(r"'((?:[^']|'')*)'", definition or "")
+        except Exception as exc:
+            print(f"meal_type constraint read warn: {type(exc).__name__}: {exc}", flush=True)
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        _MEAL_TYPE_ALLOWED = allowed
+        if allowed:
+            print(f"meal_type allowed: {allowed}", flush=True)
+    return _MEAL_TYPE_ALLOWED
+
+
+def normalize_meal_type(conn, value):
+    """Приводит «обед» к тому значению, которое реально разрешено.
+
+    Возвращает None, если подходящего нет — тогда колонку лучше не передавать вовсе,
+    иначе запись упадёт на check constraint и человек не увидит ничего.
+    """
+    if not value:
+        return None
+    text = str(value).strip()
+    allowed = meal_type_allowed(conn)
+    if not allowed:
+        return text  # ограничения нет — пишем как есть
+
+    lowered = text.lower()
+    for candidate in allowed:
+        if candidate.lower() == lowered:
+            return candidate
+
+    for group in _MEAL_GROUPS:
+        if lowered in group:
+            for candidate in allowed:
+                if candidate.lower() in group:
+                    return candidate
+            # группа распознана, но подходящего значения нет: лучше не писать
+            # ничего, чем записать «обед» как «завтрак»
+            return None
+
+    # «Импорт со скриншота», «Итог со скриншота» и прочие служебные подписи:
+    # в ограничение не влезают, поэтому пишем только в JSON, а колонку не трогаем.
+    return None
+
+
 def _column_from_error(message: str, names) -> str | None:
-    """Достаёт из текста ошибки имя колонки, из-за которой запись не прошла."""
+    """Имя колонки из текста ошибки — и для отсутствующей колонки, и для check constraint."""
     lowered = message.lower()
-    markers = ("does not exist", "не существует", "invalid input value for enum",
-               "недопустимое значение", "invalid_text_representation")
-    if not any(marker in lowered for marker in markers):
+    missing_markers = (
+        "does not exist", "не существует", "invalid input value for enum",
+        "недопустимое значение", "invalid_text_representation",
+    )
+    check_markers = ("violates check constraint", "check constraint", "нарушает ограничение")
+
+    if any(marker in lowered for marker in check_markers):
+        for name in names:
+            if name.lower() in lowered:
+                return name
+        return None
+    if not any(marker in lowered for marker in missing_markers):
         return None
     for name in names:
         if name.lower() in lowered:
@@ -1434,14 +1514,25 @@ def _column_from_error(message: str, names) -> str | None:
 
 
 def insert_food_entry(conn, values: dict) -> list:
-    """Вставляет запись в food_entry, пропуская колонки, которых нет в схеме.
+    """Вставляет запись в food_entry, подстраиваясь под реальную схему.
 
-    Возвращает список пропущенных колонок. Если упало по чему-то другому —
-    исключение поднимается дальше, чтобы не потерять реальную причину.
+    Пропускает колонки, которых нет, и колонки, чьё значение не проходит
+    check constraint. Каждая попытка идёт в своём savepoint, чтобы откат
+    не стирал уже вставленные блюда того же скриншота.
     """
+    values = dict(values)
     columns = food_entry_columns(conn)
+
     payload = {key: value for key, value in values.items() if key in columns}
     skipped = [key for key in values if key not in columns]
+
+    if "meal_type" in payload:
+        mapped = normalize_meal_type(conn, payload["meal_type"])
+        if mapped is None:
+            payload.pop("meal_type", None)
+            skipped.append("meal_type")
+        else:
+            payload["meal_type"] = mapped
 
     # пустой consumed_at не передаём: пусть сработает default колонки,
     # иначе NOT NULL без default уронит запись
@@ -1453,7 +1544,7 @@ def insert_food_entry(conn, values: dict) -> list:
     if not payload:
         raise RuntimeError("food_entry: в таблице нет ни одной подходящей колонки")
 
-    for _ in range(4):
+    for _ in range(5):
         names = list(payload)
         placeholders = ", ".join(["%s"] * len(names))
         sql = (
@@ -1461,19 +1552,16 @@ def insert_food_entry(conn, values: dict) -> list:
             f"values ({placeholders})"
         )
         try:
-            conn.execute(sql, tuple(payload[name] for name in names))
+            # savepoint: при ошибке откатывается только эта вставка
+            with conn.transaction():
+                conn.execute(sql, tuple(payload[name] for name in names))
             if skipped:
-                print(f"food_entry: пропущены колонки {skipped}", flush=True)
+                print(f"food_entry: не передавал колонки {skipped}", flush=True)
             return skipped
         except Exception as exc:
             culprit = _column_from_error(str(exc), names)
-            if culprit is None:
+            if culprit is None or culprit not in payload:
                 raise
-            # без откота транзакция уже сломана и следующий запрос не пройдёт
-            try:
-                conn.rollback()
-            except Exception:
-                pass
             payload.pop(culprit, None)
             skipped.append(culprit)
             print(f"food_entry: колонка {culprit} не подошла — {exc}", flush=True)
@@ -1569,8 +1657,8 @@ async def handle_pending_meal_text(message: types.Message, user_text: str, pendi
         return True
 
     if lowered in ("верно", "да", "всё верно", "все верно", "ага", "подтверждаю", "ок", "ok"):
-        analysis = save_confirmed_meal(telegram_user.id, pending["user_id"], extraction)
-        await message.answer("Записал ✅\n\n" + analysis)
+        save_confirmed_meal(telegram_user.id, pending["user_id"], extraction)
+        await message.answer("Записал ✅")
         return True
 
     if lowered in ("отмена", "отменить", "удали", "не надо", "стоп"):
@@ -1714,9 +1802,10 @@ async def on_meal_confirmation_button(callback: types.CallbackQuery):
         extraction["_pending_id"] = pending["id"]
         try:
             if extraction.get("kind") == "meal_photo":
-                analysis = save_confirmed_meal(callback.from_user.id, pending["user_id"], extraction)
+                save_confirmed_meal(callback.from_user.id, pending["user_id"], extraction)
+                reply_text = "Записал ✅"
             else:
-                analysis = save_confirmed_screenshot(callback.from_user.id, pending["user_id"], extraction)
+                reply_text = save_confirmed_screenshot(callback.from_user.id, pending["user_id"], extraction)
         except Exception as exc:
             print(f"Meal confirm error: {type(exc).__name__}: {exc}", flush=True)
             import traceback
@@ -1733,7 +1822,8 @@ async def on_meal_confirmation_button(callback: types.CallbackQuery):
             await callback.message.edit_reply_markup(reply_markup=None)
         except Exception:
             pass
-        await callback.message.answer(analysis)
+        # Разбор человек уже прочитал до подтверждения — второй раз он не нужен.
+        await callback.message.answer(reply_text)
         return
 
     if action == "edit":
@@ -1798,7 +1888,7 @@ async def handle_pending_nutrition_reply(message: types.Message, user_text: str)
             print(f"Screenshot text confirm error: {type(exc).__name__}: {exc}", flush=True)
             await message.answer("Не смог записать в дневник. Причина: " + f"{type(exc).__name__}: {exc}"[:600])
             return True
-        await message.answer("Записал ✅\n\n" + analysis)
+        await message.answer(analysis)
         return True
     if typed in ("отмена", "отменить", "удали", "не надо", "стоп"):
         with db_connect() as conn:
@@ -2123,11 +2213,27 @@ def _norm_words(text: str) -> str:
     return re.sub(r"\s+", " ", (text or "")).strip().lower()
 
 
-_SCORE_RE = re.compile(r"Оценка\s*:?\s*(?:10|[1-9])\s*/\s*10", re.IGNORECASE)
+# В исходнике модели «О» иногда латинская — поэтому в наборе обе буквы.
+_SCORE_RE = re.compile(r"[ОOоО]ценка\s*:?\s*(?:10|[1-9])\s*/\s*10", re.IGNORECASE)
 
 # Недавние ответы: если тот же текст уже отправляли — второй раз не шлём.
 _LAST_ANALYSIS: dict = {}
 _LAST_ANALYSIS_TTL = 90.0
+
+
+def _collapse_repeated_blocks(text: str) -> str:
+    """Убирает абзацы, которые повторяют уже сказанное выше."""
+    blocks = [part.strip() for part in re.split(r"\n\s*\n", text) if part.strip()]
+    kept: list = []
+    for block in blocks:
+        flat = _norm_words(block)
+        if kept and flat == _norm_words(kept[-1]):
+            continue
+        # длинный абзац, слово в слово встречающийся выше, — тоже повтор
+        if len(flat) > 60 and any(flat in _norm_words(prev) for prev in kept):
+            continue
+        kept.append(block)
+    return "\n\n".join(kept)
 
 
 def dedupe_analysis(text: str) -> str:
@@ -2139,7 +2245,8 @@ def dedupe_analysis(text: str) -> str:
     if len(scores) > 1:
         # всё, что начинается со второго «Оценка: X/10», — это повтор
         cleaned = cleaned[:scores[1].start()].strip()
-    return cleaned
+    # страховка на случай, когда оценку модель во второй раз не написала
+    return _collapse_repeated_blocks(cleaned)
 
 
 def analysis_already_sent(telegram_id, text: str) -> bool:
