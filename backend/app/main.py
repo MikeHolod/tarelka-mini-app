@@ -1062,6 +1062,40 @@ def parse_ai_json(text: str) -> dict:
     return value
 
 
+_MEAL_WORDS = ("завтрак", "обед", "ужин", "перекус")
+
+
+def _totals_scope_label(data: dict, meals: list) -> str:
+    """Подпись под блоком показателей: «за обед», «за день», «на экране».
+
+    Модель не всегда отвечает, к чему относится итог. Раньше на непонятное значение
+    подставлялось «итог с экрана» — человек в итоге видел «Показатели итог с экрана»,
+    что не отвечает на его же правку «должно быть за обед».
+    """
+    key = str(data.get("totals_scope") or "").strip().lower()
+
+    if key == "meal":
+        hint = str(data.get("totals_scope_meal") or "").strip().lower()
+        if hint not in _MEAL_WORDS:
+            # одна и та же подпись у всех блюд — значит это и есть тот приём пищи
+            kinds = {
+                str(meal.get("meal_type") or "").strip().lower()
+                for meal in meals
+                if isinstance(meal, dict)
+            }
+            kinds.discard("")
+            hint = next(iter(kinds)) if len(kinds) == 1 else ""
+            if hint not in _MEAL_WORDS:
+                hint = ""
+        return f"за {hint}" if hint else "за приём пищи"
+
+    if key == "daily":
+        return "за день"
+    if key == "weekly":
+        return "за неделю"
+    return "на экране"
+
+
 def format_screenshot_extraction(data: dict) -> str:
     """Render extracted screenshot data for explicit user confirmation."""
     labels = {
@@ -1105,12 +1139,7 @@ def format_screenshot_extraction(data: dict) -> str:
     if not isinstance(totals, dict):
         totals = {}
     if any(value is not None for value in totals.values()):
-        scope_labels = {
-            "meal": "за приём пищи",
-            "daily": "за день",
-            "weekly": "за неделю",
-        }
-        scope = scope_labels.get(str(data.get("totals_scope") or "").lower(), "итог с экрана")
+        scope = _totals_scope_label(data, meals)
         lines.append(f"\nПоказатели {scope}:")
         for key, label in (("calories_kcal", "Калории"), ("protein_g", "Белки"),
                            ("fat_g", "Жиры"), ("carbs_g", "Углеводы")):
@@ -1709,7 +1738,10 @@ def save_confirmed_screenshot(telegram_id: int, user_id: int, extraction: dict) 
     lines = ["Записал в дневник \u2705"]
     for meal in meals:
         kcal = meal.get("calories_kcal")
-        name = meal.get("name") or "Блюдо"
+        name = meal.get("name")
+        if not name:
+            kind = str(meal.get("meal_type") or "").strip()
+            name = f"Без названия ({kind})" if kind else "Без названия"
         if kcal is None:
             lines.append(f"• {name}")
         else:
@@ -1903,8 +1935,18 @@ async def handle_pending_nutrition_reply(message: types.Message, user_text: str)
 Ты управляешь подтверждением распознанного скриншота питания.
 Верни только JSON: {"action":"CONFIRM|UPDATE|QUESTION|CANCEL|UNCLEAR",
 "extraction":{...}, "reply":"короткий ответ пользователю"}.
-В extraction сохрани исходную структуру: screen_type,date,totals_scope,meals,
+В extraction сохрани исходную структуру: screen_type,date,totals_scope,totals_scope_meal,meals,
 daily_totals,uncertain,notes.
+
+ЕСЛИ ПОЛЬЗОВАТЕЛЬ ПРОСИТ ИЗМЕНИТЬ, ЗА КАКОЙ ПЕРИОД ПОКАЗАНЫ ПОКАЗАТЕЛИ
+(«не за день, а за обед», «покажи только завтрак» и подобное):
+- поставь totals_scope="meal", а в totals_scope_meal напиши приём пищи одним словом:
+  завтрак, обед, ужин или перекус;
+- ПЕРЕСЧИТАЙ daily_totals сам, сложив блюда только этого приёма пищи
+  (калории, белки, жиры и углеводы). Не оставляй там дневной итог с экрана.
+- Если у блюд нет meal_type и приём определить нельзя — оставь totals_scope="unknown"
+  и задай один короткий вопрос в reply.
+Если правка не про период — не трогай totals_scope и daily_totals.
 CONFIRM разрешён ТОЛЬКО если пользователь явно подтвердил, что распознавание верно
 (например: «да, всё правильно», «подтверждаю»). Не считай вопрос или «ок» без контекста
 однозначным подтверждением. Если пользователь исправляет/добавляет данные — UPDATE,
