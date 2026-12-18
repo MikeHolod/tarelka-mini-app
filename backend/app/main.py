@@ -26,6 +26,10 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 app = FastAPI(title="Tarelka API", version="0.2.0")
+
+# Момент, когда процесс поднялся. По нему в логах видно, сколько длится
+# холодный старт после сна Render.
+PROCESS_STARTED_AT = datetime.now(ZoneInfo("Europe/Moscow"))
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
@@ -88,6 +92,22 @@ def db_connect():
                 f"{type(exc).__name__}"
             )
         ) from exc
+
+
+@app.api_route("/ping", methods=["GET", "HEAD"])
+def ping():
+    """Будильник. Отвечает мгновенно и НЕ трогает базу.
+
+    Нужен внешнему пингеру, который дёргает адрес каждые 5 минут и не даёт
+    Render усыпить сервис. /health для этого не годится: он ходит в базу,
+    а если база притормозит, пингер решит, что сервис лежит.
+    """
+    uptime = (datetime.now(ZoneInfo("Europe/Moscow")) - PROCESS_STARTED_AT).total_seconds()
+    return {
+        "ok": True,
+        "service": "tarelka-api",
+        "uptime_seconds": int(uptime) if uptime >= 0 else 0,
+    }
 
 
 @app.get("/health")
