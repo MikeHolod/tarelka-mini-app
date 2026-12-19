@@ -2217,6 +2217,48 @@ CONFIRM разрешён ТОЛЬКО если пользователь явно
         return True
 
 
+_SMALL_TALK = {
+    "привет",
+    "приветик",
+    "здравствуй",
+    "здравствуйте",
+    "хай",
+    "hello",
+    "hi",
+    "доброе утро",
+    "добрый день",
+    "добрый вечер",
+    "доброй ночи",
+    "как дела",
+    "как ты",
+    "спасибо",
+    "спасибочки",
+    "пока",
+    "до свидания",
+}
+
+
+def _is_small_talk(text: str) -> bool:
+    """Приветствие или вежливость.
+
+    Для таких сообщений классификатор всегда отвечает CHAT, поэтому лишний
+    запрос к модели можно не делать — ответ приходит на несколько секунд быстрее.
+    """
+    cleaned = re.sub(r"[^\w\s]+", " ", (text or "").lower())
+    return " ".join(cleaned.split()) in _SMALL_TALK
+
+
+async def _show_typing(message: types.Message) -> None:
+    """Показывает в чате «печатает…», пока модель думает.
+
+    Любая ошибка Telegram здесь не должна ломать ответ — поэтому глушим.
+    """
+    try:
+        await message.bot.send_chat_action(message.chat.id, "typing")
+    except Exception:
+        pass
+
+
 async def process_nutrition_chat(
     message: types.Message,
     user_text: str,
@@ -2248,7 +2290,7 @@ async def process_nutrition_chat(
                 from public.telegram_chat_message
                 where telegram_id = %s
                 order by created_at desc, id desc
-                limit 40
+                limit 24
                 """,
                 (telegram_user.id,),
             ).fetchall()
@@ -2261,7 +2303,7 @@ async def process_nutrition_chat(
             )
 
         conversation = [
-            {"role": item["role"], "content": item["content"]}
+            {"role": item["role"], "content": str(item["content"] or "")[:1200]}
             for item in reversed(history)
         ]
 
@@ -2365,6 +2407,8 @@ async def process_nutrition_chat(
 - Помогай сделать следующий реалистичный шаг, а не добиваться идеального
   питания.
 """ + "\n\n" + context_text
+
+        await _show_typing(message)
 
         client = OpenAI(api_key=OPENAI_API_KEY)
         response = client.responses.create(
@@ -3022,6 +3066,12 @@ async def process_food_text(message: types.Message, state: FSMContext):
         return
 
 
+    await _show_typing(message)
+
+    if _is_small_talk(user_text):
+        await process_nutrition_chat(message, user_text)
+        return
+
     try:
         with db_connect() as conn:
             history = conn.execute(
@@ -3038,7 +3088,7 @@ async def process_food_text(message: types.Message, state: FSMContext):
         classification_input = [
             {
                 "role": item["role"],
-                "content": item["content"],
+                "content": str(item["content"] or "")[:1200],
             }
             for item in reversed(history)
         ]
@@ -3110,6 +3160,8 @@ CLARIFY — намерение действительно непонятно.
         return
 
     await message.answer("Принял! Сейчас разберусь, что у тебя было на тарелке.")
+
+    await _show_typing(message)
 
     try:
         prompt = FOOD_ANALYSIS_PROMPT + BUDDY_STYLE
