@@ -8,6 +8,7 @@ import hmac
 import itertools
 import json
 import os
+import random
 import re
 import time
 from datetime import date, datetime, timedelta
@@ -201,6 +202,58 @@ def upsert_user(conn, user: dict) -> int:
         (row["id"],),
     )
     return row["id"]
+
+
+GOAL_OPTIONS = (
+    "Постепенно похудеть",
+    "Наладить питание",
+    "Похудеть, сохранив мышцы",
+    "Следить за собой",
+)
+
+_FEATURE_TABLES_READY = False
+
+
+def _ensure_feature_tables(conn) -> None:
+    """Создаёт служебные таблицы напоминаний и недельных отчётов, если их ещё нет."""
+    global _FEATURE_TABLES_READY
+    if _FEATURE_TABLES_READY:
+        return
+
+    conn.execute(
+        """
+        create table if not exists public.reminder_state (
+            user_id bigint primary key,
+            enabled boolean not null default true,
+            updated_at timestamptz default now()
+        )
+        """
+    )
+    conn.execute(
+        """
+        create table if not exists public.daily_reminder_log (
+            user_id bigint not null,
+            day date not null,
+            sent_at timestamptz default now(),
+            primary key (user_id, day)
+        )
+        """
+    )
+    conn.execute(
+        """
+        create table if not exists public.weekly_report_log (
+            id bigserial primary key,
+            user_id bigint not null,
+            week_start date not null,
+            status text not null,
+            started_at timestamptz,
+            sent_at timestamptz,
+            error text,
+            unique (user_id, week_start)
+        )
+        """
+    )
+    _FEATURE_TABLES_READY = True
 
 
 @app.post("/api/auth/telegram")
@@ -546,6 +599,7 @@ class Registration(StatesGroup):
     chest = State()
 class ProfileEdit(StatesGroup):
     weight = State()
+    measures = State()
 
 @router.message(CommandStart())
 async def start_command(message: types.Message, state: FSMContext):
@@ -626,8 +680,23 @@ async def start_command(message: types.Message, state: FSMContext):
     )
 
     await message.answer(
-        "Привет! 🥗\n\n"
-        "Давай познакомимся и настроим Тарелку под тебя.\n\n"
+        "Привет! Я — Тарелка 🥗\n\n"
+        "Помогаю по-доброму следить за тем, что ты ешь. Не считаю калории до грамма "
+        "и не читаю нотаций — просто смотрю на тарелку и подсказываю, как сделать её "
+        "сбалансированнее.\n\n"
+        "Как я оцениваю еду:\n"
+        "по Гарвардской тарелке — половина тарелки овощи и фрукты, четверть цельные крупы, "
+        "четверть белок. За это ставлю оценку от 1 до 10.\n\n"
+        "Что умею:\n"
+        "• 📸 разобрать фото еды — что на тарелке и насколько это сбалансировано\n"
+        "• ✍️ понять текстом — напиши «съел банан» или «обед: суп и котлета»\n"
+        "• 📊 показать прогресс — вес, замеры, как всё меняется\n"
+        "• 📅 раз в неделю присылать сводку\n\n"
+        "Как пользоваться:\n"
+        "1. Напиши, что съел, или пришли фото\n"
+        "2. Я покажу разбор и оценку — если понял не так, нажми «Поправить»\n"
+        "3. Смотри прогресс кнопкой «📈 Прогресс»\n\n"
+        "Давай познакомимся и настроим всё под тебя.\n"
         "Для начала выбери свой пол:",
         reply_markup=keyboard,
     )
@@ -956,7 +1025,7 @@ async def process_measurements(message: types.Message, state: FSMContext):
 
 
 
-FOOD_ANALYSIS_PROMPT = 'Ты — нутрициологический помощник приложения «Тарелка». Анализируй именно описанное или изображённое блюдо и отвечай по-русски, на «ты», спокойно и доброжелательно.\n\nСначала определи тип блюда: основное блюдо, суп, салат, гарнир, перекус, десерт, суши/роллы, бургер, пицца или другое. Оценивай с учётом назначения блюда и контекста. Не требуй, чтобы каждое блюдо соответствовало принципу Гарвардской тарелки: используй его только как ориентир для обычных основных приёмов пищи.\n\nОписывай только продукты и компоненты, которые можно достаточно уверенно распознать. Не додумывай скрытые ингредиенты, состав соуса, способ приготовления, точный вес порции, калорийность или БЖУ. Если сомневаешься, прямо обозначь это и предложи пользователю уточнить состав.\n\nВ начале ответа обязательно укажи честную оценку целым числом от 1 до 10 отдельной строкой: «Оценка: 8/10». Оценивай качество состава с учётом типа блюда. Не снижай оценку десерту за отсутствие овощей или белка; не занижай её только из-за теста, сыра, риса или сахара.\n\nНе предлагай автоматически добавлять фрукты к основным блюдам. Не требуй овощи к каждой пицце или бургеру. Не придумывай рекомендации ради рекомендации. Если есть конкретное реалистичное улучшение — предложи одно. Если существенных изменений не требуется, так и скажи.\n\nНачинай с оценки и сути. Не морализируй, не ругай пользователя, не называй еду плохой. Отвечай коротко, конкретно и естественно.'
+FOOD_ANALYSIS_PROMPT = 'Ты — нутрициологический помощник приложения «Тарелка». Анализируй именно описанное или изображённое блюдо и отвечай по-русски, на «ты», спокойно и доброжелательно.\n\nСначала определи тип блюда: основное блюдо, суп, салат, гарнир, перекус, десерт, суши/роллы, бургер, пицца или другое.\n\nОПОРА ДЛЯ ОЦЕНКИ — ГАРВАРДСКАЯ ТАРЕЛКА:\n• половина тарелки — овощи и фрукты (разные, лучше цветные);\n• четверть — цельные крупы (гречка, овсянка, бурый рис, цельнозерновой хлеб, паста из твёрдых сортов);\n• четверть — белок (рыба, птица, яйца, бобовые, орехи, творог; красное мясо — изредка);\n• плюс растительные масла, вода вместо сладких напитков, минимум сахара и переработанных продуктов.\n\nОценивай, какая доля тарелки занята каждым блоком, и ставь оценку от 1 до 10:\n9–10 — половина овощи и фрукты, четверть цельные крупы, четверть белок.\n7–8 — в целом по тарелке, но чего-то не хватает или часть слабее.\n5–6 — овощей мало, или белок жирный или переработанный, или крупы рафинированные (белый рис, белый хлеб, обычная паста).\n3–4 — почти всё рафинированные углеводы, сахар или фастфуд; овощей почти нет.\n1–2 — сладкое, десерт или фастфуд без всего остального.\n\nПРАВИЛА ОЦЕНКИ (соблюдай строго):\n- Рафинированные углеводы — белый рис, белый хлеб, лапша, сахар — это всегда минус к оценке, даже если это обычная еда.\n- Суши и роллы, где почти всё — белый рис, а рыбы и овощей мало, — это 4–5 из 10.\n- Переработанное мясо (колбаса, сосиски, бекон) — минус.\n- Сладкое не может получить выше 5 из 10.\n- 10 из 10 — только если овощей или фруктов примерно половина тарелки.\n- Оценивай по составу на тарелке, а не по названию блюда.\n\nОписание блюда: если чего-то не видно или непонятно — так и скажи и предложи уточнить состав. Не додумывай скрытые ингредиенты, состав соуса, способ приготовления. Не утверждай, что знаешь точную калорийность по фотографии.\n\nВ начале ответа обязательно укажи честную оценку целым числом от 1 до 10 отдельной строкой: «Оценка: 8/10». В первом абзаце коротко объясни, что на тарелке: сколько овощей, круп и белка.\n\nНе предлагай автоматически добавлять фрукты к основным блюдам. Не придумывай рекомендации ради рекомендации. Если есть конкретное реалистичное улучшение — предложи одно. Если существенных изменений не требуется, так и скажи.\n\nНачинай с оценки и сути. Не морализируй, не ругай пользователя, не называй еду плохой. Отвечай коротко, конкретно и естественно.'
 
 
 def _nutrition_value(value):
@@ -2984,6 +3053,18 @@ async def show_profile(message: types.Message, state: FSMContext):
         else:
             lines.append("Замеры пока не добавлены.")
 
+        reminders_on = True
+        try:
+            with db_connect() as conn2:
+                reminder_row = conn2.execute(
+                    "select enabled from public.reminder_state where user_id="
+                    "(select id from public.app_user where telegram_id=%s)",
+                    (telegram_user.id,),
+                ).fetchone()
+                reminders_on = True if reminder_row is None else bool(reminder_row["enabled"])
+        except Exception:
+            pass
+
         await message.answer(
             "\n".join(lines),
             reply_markup=types.InlineKeyboardMarkup(
@@ -2993,7 +3074,23 @@ async def show_profile(message: types.Message, state: FSMContext):
                             text="✏️ Изменить вес",
                             callback_data="edit_weight",
                         )
-                    ]
+                    ],
+                    [
+                        types.InlineKeyboardButton(
+                            text="🎯 Изменить цель",
+                            callback_data="edit_goal",
+                        ),
+                        types.InlineKeyboardButton(
+                            text="📏 Изменить замеры",
+                            callback_data="edit_measures",
+                        ),
+                    ],
+                    [
+                        types.InlineKeyboardButton(
+                            text="🔔 Напоминания: вкл" if reminders_on else "🔕 Напоминания: выкл",
+                            callback_data="toggle_reminders",
+                        )
+                    ],
                 ]
             ),
         )
@@ -3018,6 +3115,184 @@ async def start_weight_edit(callback: types.CallbackQuery, state: FSMContext):
     )
 
     await callback.answer()
+
+
+@router.callback_query(lambda callback: callback.data == "edit_goal")
+async def start_goal_edit(callback: types.CallbackQuery, state: FSMContext):
+    keyboard = types.InlineKeyboardMarkup(
+        inline_keyboard=[
+            [types.InlineKeyboardButton(text=goal, callback_data=f"set_goal:{index}")]
+            for index, goal in enumerate(GOAL_OPTIONS)
+        ]
+    )
+    await callback.message.answer("Выбери новую цель:", reply_markup=keyboard)
+    await callback.answer()
+
+
+@router.callback_query(
+    lambda callback: bool(callback.data) and callback.data.startswith("set_goal:")
+)
+async def apply_goal_edit(callback: types.CallbackQuery, state: FSMContext):
+    try:
+        index = int(callback.data.split(":", 1)[1])
+        goal = GOAL_OPTIONS[index]
+    except (ValueError, IndexError):
+        await callback.answer("Не понял выбор", show_alert=True)
+        return
+
+    try:
+        with db_connect() as conn:
+            conn.execute(
+                "update public.app_user set goal=%s, updated_at=now() where telegram_id=%s",
+                (goal, callback.from_user.id),
+            )
+    except Exception as exc:
+        print(f"Goal edit error: {type(exc).__name__}: {exc}", flush=True)
+        await callback.answer("Не получилось обновить цель", show_alert=True)
+        return
+
+    await callback.answer("Цель обновлена")
+    await callback.message.answer(f"🎯 Новая цель: {goal}")
+
+
+@router.callback_query(lambda callback: callback.data == "edit_measures")
+async def start_measures_edit(callback: types.CallbackQuery, state: FSMContext):
+    await state.set_state(ProfileEdit.measures)
+    await callback.message.answer(
+        "Введи замеры через запятую в порядке: талия, бёдра, грудь.\n\n"
+        "Например: 80, 95, 92\n"
+        "Можно пропустить отдельный замер: 80, -, 92\n"
+        "Или напиши «Пропустить»."
+    )
+    await callback.answer()
+
+
+@router.callback_query(lambda callback: callback.data == "toggle_reminders")
+async def toggle_reminders(callback: types.CallbackQuery):
+    try:
+        with db_connect() as conn:
+            _ensure_feature_tables(conn)
+            user = conn.execute(
+                "select id from public.app_user where telegram_id=%s",
+                (callback.from_user.id,),
+            ).fetchone()
+            if user is None:
+                await callback.answer("Сначала /start", show_alert=True)
+                return
+
+            row = conn.execute(
+                "select enabled from public.reminder_state where user_id=%s",
+                (user["id"],),
+            ).fetchone()
+            enabled = not (True if row is None else bool(row["enabled"]))
+
+            conn.execute(
+                """
+                insert into public.reminder_state (user_id, enabled, updated_at)
+                values (%s, %s, now())
+                on conflict (user_id) do update
+                set enabled=excluded.enabled, updated_at=now()
+                """,
+                (user["id"], enabled),
+            )
+    except Exception as exc:
+        print(f"Reminder toggle error: {type(exc).__name__}: {exc}", flush=True)
+        await callback.answer("Не получилось. Попробуй позже.", show_alert=True)
+        return
+
+    if enabled:
+        await callback.message.answer(
+            "🔔 Напоминания включены. Буду писать в 19:00, если дневник за день пуст."
+        )
+    else:
+        await callback.message.answer("🔕 Напоминания выключены. В 19:00 больше не пишу.")
+
+    await callback.answer("Готово")
+
+
+@router.message(ProfileEdit.measures)
+async def process_measures_edit(message: types.Message, state: FSMContext):
+    if message.text == "👤 Мои данные":
+        await state.clear()
+        await show_profile(message, state)
+        return
+
+    text = (message.text or "").strip()
+
+    if text.lower() == "пропустить":
+        await state.clear()
+        await message.answer("Хорошо, замеры не меняю.")
+        return
+
+    try:
+        values = [value.strip() for value in text.split(",")]
+        if not 1 <= len(values) <= 3:
+            raise ValueError
+
+        measurements = []
+        for value in values:
+            if value in ("-", "—", ""):
+                measurements.append(None)
+            else:
+                number = float(value.replace(",", "."))
+                if not 20 <= number <= 250:
+                    raise ValueError
+                measurements.append(number)
+
+        measurements += [None] * (3 - len(measurements))
+        waist, hips, chest = measurements
+
+        if waist is None and hips is None and chest is None:
+            raise ValueError
+    except (ValueError, AttributeError):
+        await message.answer(
+            "Не получилось разобрать замеры.\n\n"
+            "Введи значения через запятую в порядке талия, бёдра, грудь.\n"
+            "Например: 80, 95, 92\n"
+            "Для пропуска отдельного замера используй «-».\n"
+            "Или напиши «Пропустить»."
+        )
+        return
+
+    try:
+        with db_connect() as conn:
+            user = conn.execute(
+                "select id, current_weight_kg, initial_weight_kg from public.app_user where telegram_id=%s",
+                (message.from_user.id,),
+            ).fetchone()
+
+            if user is None:
+                await state.clear()
+                await message.answer("Не нашёл твой профиль. Попробуй начать с /start.")
+                return
+
+            weight = (
+                user["current_weight_kg"]
+                if user["current_weight_kg"] is not None
+                else user["initial_weight_kg"]
+            )
+
+            conn.execute(
+                """
+                insert into public.measurement
+                    (user_id, weight_kg, waist_cm, hips_cm, chest_cm, measured_at)
+                values (%s, %s, %s, %s, %s, now())
+                """,
+                (user["id"], weight, waist, hips, chest),
+            )
+    except Exception as exc:
+        print(f"Measurements edit error: {type(exc).__name__}: {exc}", flush=True)
+        await message.answer("Не получилось сохранить замеры. Попробуй немного позже.")
+        return
+
+    await state.clear()
+
+    parts = []
+    for label, value in (("Талия", waist), ("Бёдра", hips), ("Грудь", chest)):
+        if value is not None:
+            parts.append(f"{label}: {value:g} см")
+
+    await message.answer("📏 Замеры обновлены: " + ", ".join(parts))
 
 
 @router.message(
@@ -3279,7 +3554,9 @@ def _weekly_report_text(profile: dict, entries: list, week_start: date, week_end
             f"Итоги недели {week_start:%d.%m}–{week_end:%d.%m}\n\n"
             "В дневнике пока нет записей за эту неделю. Поэтому я не могу оценить, "
             "насколько регулярно получалось питаться и как складывалась калорийность. "
-            "Это не означает, что неделя прошла плохо — просто мне не хватает данных."
+            "Это не означает, что неделя прошла плохо — просто мне не хватает данных. "
+            "Спасибо, что читаешь сводку. Начни со следующей недели с одной записи в день — "
+            "этого уже достаточно, чтобы я увидел картину."
         )
 
     entries_payload = []
@@ -3325,12 +3602,16 @@ def _weekly_report_text(profile: dict, entries: list, week_start: date, week_end
     if OPENAI_API_KEY:
         try:
             prompt = """
-Составь короткий еженедельный отчёт нутрициолога на русском языке.
+Составь короткий еженедельный отчёт-поддержку на русском языке.
 Используй только переданные записи дневника. Не выдавай число записей за полный рацион.
-Отметь один-два наблюдаемых успеха/положительных момента и одну возможную зону внимания,
-только если они реально подтверждаются данными. Не ругай пользователя и не морализируй.
-Не оценивай калорийность как нормальную/избыточную без персональной нормы и полных данных.
-Не придумывай продукты, регулярность или выводы о здоровье. 3–5 коротких предложений.
+Начни с похвалы: тепло и конкретно отметь, что у пользователя получилось за эту неделю —
+сколько дней он вёл дневник, сколько записей сделал, какие блюда были сбалансированными.
+Похвала должна опираться на переданные данные, а не быть общей фразой.
+Потом мягко предложи одну возможную зону внимания, только если она реально подтверждается данными.
+Тон — дружелюбный и ободряющий, можно с лёгкой улыбкой, но без подколов и осуждения.
+Не ругай пользователя и не морализируй. Не оценивай калорийность как нормальную/избыточную
+без персональной нормы и полных данных. Не придумывай продукты, регулярность или выводы
+о здоровье. 3–5 коротких предложений.
 """
             ai = OpenAI(api_key=OPENAI_API_KEY).responses.create(
                 model="gpt-4o-mini", instructions=prompt,
@@ -3344,6 +3625,95 @@ def _weekly_report_text(profile: dict, entries: list, week_start: date, week_end
         except Exception as exc:
             print(f"Weekly report AI summary error: {type(exc).__name__}: {exc}", flush=True)
     return "\n\n".join(summary)
+
+
+REMINDER_MESSAGES = (
+    "🕖 19:00. Я не навязчивый, просто спрошу: а дневник сегодня видел? Записей за день нет — как будто и не ел. Напиши, что было на тарелке, и совесть будет чиста.",
+    "🕖 Вечер, а в дневнике за сегодня пусто. Ты там воздухом питаешься? Напиши, что ел, — я не осужу, я запишу.",
+    "🕖 19:00, а тарелка за день так и не описана. Давай, расскажи, что было, — я послушаю и оценю.",
+)
+
+
+@app.post("/internal/daily-reminder")
+async def send_daily_reminders(
+    x_weekly_report_token: str = Header(default="", alias="X-Weekly-Report-Token"),
+):
+    if not WEEKLY_REPORT_TOKEN or not hmac.compare_digest(x_weekly_report_token, WEEKLY_REPORT_TOKEN):
+        raise HTTPException(status_code=403, detail="Invalid reminder token")
+    if bot is None:
+        raise HTTPException(status_code=503, detail="Telegram bot is not configured")
+
+    moscow = ZoneInfo("Europe/Moscow")
+    now_local = datetime.now(moscow)
+    day_start = datetime(now_local.year, now_local.month, now_local.day, tzinfo=moscow)
+    day_end = day_start + timedelta(days=1)
+
+    sent = 0
+    skipped = 0
+    errors = 0
+
+    with db_connect() as conn:
+        _ensure_feature_tables(conn)
+        users = conn.execute(
+            "select id, telegram_id from public.app_user where telegram_id is not null and goal is not null"
+        ).fetchall()
+
+    for user in users:
+        try:
+            with db_connect() as conn:
+                state_row = conn.execute(
+                    "select enabled from public.reminder_state where user_id=%s",
+                    (user["id"],),
+                ).fetchone()
+                if state_row is not None and not state_row["enabled"]:
+                    skipped += 1
+                    continue
+
+                logged = conn.execute(
+                    """select 1 from public.food_entry
+                       where user_id=%s and created_at >= %s and created_at < %s
+                       limit 1""",
+                    (user["id"], day_start, day_end),
+                ).fetchone()
+                if logged:
+                    skipped += 1
+                    continue
+
+                claim = conn.execute(
+                    """insert into public.daily_reminder_log (user_id, day)
+                       values (%s, %s)
+                       on conflict (user_id, day) do nothing
+                       returning user_id""",
+                    (user["id"], now_local.date()),
+                ).fetchone()
+                if claim is None:
+                    skipped += 1
+                    continue
+
+            await bot.send_message(user["telegram_id"], random.choice(REMINDER_MESSAGES))
+            sent += 1
+        except Exception as exc:
+            errors += 1
+            print(
+                f"Daily reminder error for user {user.get('id')}: {type(exc).__name__}: {exc}",
+                flush=True,
+            )
+            try:
+                with db_connect() as conn:
+                    conn.execute(
+                        "delete from public.daily_reminder_log where user_id=%s and day=%s",
+                        (user["id"], now_local.date()),
+                    )
+            except Exception:
+                pass
+
+    return {
+        "ok": True,
+        "date": str(now_local.date()),
+        "sent": sent,
+        "skipped": skipped,
+        "errors": errors,
+    }
 
 
 @app.post("/internal/weekly-report")
@@ -3424,6 +3794,12 @@ async def send_weekly_reports(x_weekly_report_token: str = Header(default="", al
 dp.include_router(router)
 @app.on_event("startup")
 async def setup_telegram_webhook():
+    try:
+        with db_connect() as conn:
+            _ensure_feature_tables(conn)
+    except Exception as exc:
+        print(f"Feature tables init error: {type(exc).__name__}: {exc}", flush=True)
+
     if bot is None:
         print("Telegram bot is not configured", flush=True)
         return
